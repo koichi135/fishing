@@ -5,297 +5,392 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>深海の入り江 - WebGPU 釣りゲーム</title>
 <style>
+  :root {
+    --ink: #f5efe2; --dim: rgba(245, 239, 226, 0.72); --faint: rgba(245, 239, 226, 0.26);
+    --brass: #ecc27a; --alert: #ff6a48; --sea: #8fe0d8; --night: 5, 14, 21;
+    --mincho: "Hiragino Mincho ProN", "Yu Mincho", YuMincho, "Noto Serif CJK JP", "Noto Serif JP", "BIZ UDPMincho", serif;
+    --sans: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans CJK JP", "Noto Sans JP", sans-serif;
+    --num: "DIN Alternate", Bahnschrift, "sans-serif-condensed", "Roboto Condensed", "Avenir Next", var(--sans);
+    --d: min(172px, 36vh); --edge: max(20px, 3vw);
+    --t: env(safe-area-inset-top, 0px); --b: env(safe-area-inset-bottom, 0px); --l: env(safe-area-inset-left, 0px); --r: env(safe-area-inset-right, 0px);
+    --ease: cubic-bezier(0.16, 1, 0.3, 1); --sh: 0 0 2px rgba(var(--night), 0.55), 0 1px 10px rgba(var(--night), 0.7);
+  }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body { width: 100%; height: 100%; overflow: hidden; background: #04121f; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #050e15; }
   body {
-    font-family: "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic", sans-serif;
+    font-family: var(--sans); color: var(--ink); font-size: 14px; line-height: 1.6;
     position: fixed; inset: 0; /* iOSのスクロールバウンス防止 */
-    user-select: none; -webkit-user-select: none;
+    user-select: none; -webkit-user-select: none; -webkit-font-smoothing: antialiased;
   }
   #app { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--brass); outline-offset: 3px; }
+  svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+  kbd {
+    font: 600 11px/18px var(--num); display: inline-block; min-width: 20px; padding: 0 6px; text-align: center;
+    border: 1px solid var(--dim); border-radius: 3px; color: var(--ink); background: rgba(var(--night), 0.45);
+  }
+  @media (hover: none), (pointer: coarse) { kbd, .keyonly { display: none !important; } }
 
-  button {
-    font-family: inherit; border: none; border-radius: 12px; color: #fff;
-    font-weight: bold; cursor: pointer; touch-action: manipulation;
-    -webkit-tap-highlight-color: transparent; transition: filter 0.15s, transform 0.1s;
-  }
-  button:active { filter: brightness(1.3); transform: scale(0.97); }
-  button.disabled { opacity: 0.35; pointer-events: none; }
+  /* ---- 画面周辺の陰(文字の下地) ---- */
+  .shade { position: absolute; left: 0; right: 0; pointer-events: none; transition: opacity 0.8s; }
+  #shT { top: 0; height: 150px; background: linear-gradient(180deg, rgba(var(--night), 0.5), transparent); }
+  #shB { bottom: 0; height: 300px; background: radial-gradient(60% 100% at 50% 100%, rgba(var(--night), 0.62), transparent); }
+  #alarm { position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.3s; background: radial-gradient(ellipse at center, transparent 52%, rgba(200, 40, 18, 0.55) 100%); }
+  #alarm.on { opacity: 1; animation: throb 0.5s infinite alternate ease-in-out; }
+  @keyframes throb { to { opacity: 0.45; } }
 
-  /* ---- 上部HUD ---- */
-  #hud {
-    position: absolute; top: calc(8px + env(safe-area-inset-top)); left: 10px; right: 10px;
-    display: flex; gap: 6px; justify-content: flex-start; pointer-events: none;
-  }
-  .chip {
-    background: rgba(6, 22, 38, 0.72); backdrop-filter: blur(4px);
-    border: 1px solid rgba(120, 190, 255, 0.25); border-radius: 8px;
-    color: #dcecfa; padding: 4px 10px; font-size: 12px; text-align: center;
-  }
-  .chip .k { font-size: 10px; color: #7fa8c9; display: block; }
-  .chip .v { font-size: 14px; color: #fff; font-variant-numeric: tabular-nums; }
+  /* ---- HUD 共通: 状態(body[data-s])で出し入れ ---- */
+  .hud { position: absolute; transition: opacity 0.5s, transform 0.7s var(--ease), visibility 0s; text-shadow: var(--sh); }
+  .title .hud, .menu .hud, .free .hud:not(.keep), .title .shade, .menu .shade, .free .shade,
+  body:not([data-s="ready"]) #place,
+  body:not([data-s="retrieve"]):not([data-s="bite"]):not([data-s="fight"]) :is(#depth, #range),
+  body[data-s="result"] .hud, body[data-s="flying"] #dial, body[data-s="bite"] #dial,
+  body:not([data-s="fight"]) #foe { opacity: 0; visibility: hidden; transition: opacity 0.3s, visibility 0s 0.3s; pointer-events: none; }
 
-  /* ---- テンションゲージ(ファイト中) ---- */
-  #tensionWrap {
-    position: absolute; top: calc(58px + env(safe-area-inset-top)); left: 50%;
-    transform: translateX(-50%); width: min(78vw, 340px); display: none;
+  #place { left: calc(var(--edge) + var(--l)); top: calc(18px + var(--t)); }
+  #place h1 { font: 600 21px/1.3 var(--mincho); letter-spacing: 0.16em; }
+  #place p { font-size: 12.5px; color: var(--dim); margin-top: 3px; }
+  #place b { font: 600 16px/1 var(--num); color: var(--ink); margin: 0 2px 0 5px; }
+  #place i { font-style: normal; margin-left: 14px; }
+
+  #tools { right: calc(var(--edge) - 10px + var(--r)); top: calc(10px + var(--t)); display: flex; }
+  .ico { width: 44px; height: 44px; display: grid; place-items: center; color: var(--ink); opacity: 0.85; transition: opacity 0.2s, color 0.2s; }
+  .ico svg { width: 24px; height: 24px; filter: drop-shadow(0 0 5px rgba(var(--night), 0.9)); }
+  .ico:hover, .ico.on { opacity: 1; color: var(--brass); }
+  body:is([data-s="charge"], [data-s="flying"], [data-s="bite"], [data-s="fight"]):not(.free) #tools { opacity: 0; visibility: hidden; }
+
+  /* ---- 上: 岸までの距離と魚の体力 ---- */
+  #range { top: calc(20px + var(--t)); left: 50%; width: min(400px, 62vw); transform: translateX(-50%); text-align: center; }
+  #range .v { font: 600 30px/1 var(--num); }
+  #range .v small { font-size: 15px; color: var(--dim); margin-left: 3px; }
+  .rail { position: relative; height: 1px; background: var(--dim); margin-top: 11px; box-shadow: 0 0 6px rgba(var(--night), 0.8); }
+  .rail::before, .rail::after { content: ""; position: absolute; top: -4px; width: 1px; height: 9px; background: var(--ink); }
+  .rail::before { left: 0; } .rail::after { right: 0; } [data-s="fight"] .rail::after { background: var(--alert); width: 2px; }
+  .rail i { position: absolute; top: -4px; width: 9px; height: 9px; margin-left: -4.5px; background: var(--ink); transform: rotate(45deg); box-shadow: 0 0 8px rgba(var(--night), 0.8); }
+  #range .ends { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--dim); margin-top: 7px; }
+  #foe { left: 50%; transform: translateX(-50%); top: calc(104px + var(--t)); width: min(400px, 62vw); text-align: center; }
+  #foe .n { font: 600 17px/1.4 var(--mincho); letter-spacing: 0.14em; }
+  #foe .bar { height: 5px; margin-top: 6px; background: rgba(var(--night), 0.6); box-shadow: 0 0 0 1px rgba(245, 239, 226, 0.3); }
+  #foe .bar i { display: block; height: 100%; background: var(--ink); transition: width 0.2s linear; }
+
+  /* ---- 左: 深度計 ---- */
+  #depth { left: calc(var(--edge) + var(--l)); top: 22vh; height: 38vh; width: 90px; }
+  #depth .scale { position: absolute; inset: 0 auto 0 0; width: 13px; border-left: 1px solid var(--dim);
+    background: repeating-linear-gradient(180deg, var(--dim) 0 1px, transparent 1px 20%), repeating-linear-gradient(180deg, var(--faint) 0 1px, transparent 1px 4%); background-size: 13px 100%, 6px 100%; background-repeat: no-repeat; }
+  #depth .bed { position: absolute; left: 1px; bottom: 0; width: 26px; background: linear-gradient(90deg, rgba(236, 194, 122, 0.5), transparent); border-top: 1px solid var(--brass); transition: height 0.3s; }
+  #depth .aim { position: absolute; left: -7px; width: 5px; height: 1px; background: var(--brass); box-shadow: 0 0 0 0.5px var(--brass); }
+  #depth .mk { position: absolute; left: 6px; display: flex; align-items: center; gap: 7px; transform: translateY(-50%); white-space: nowrap; }
+  #depth .mk::before { content: ""; width: 14px; height: 2px; background: var(--ink); box-shadow: 0 0 6px rgba(var(--night), 0.9); }
+  #depth .mk b { font: 600 20px/1 var(--num); } #depth .mk small { font-size: 12px; color: var(--dim); }
+  #depth .cap { position: absolute; top: -26px; left: 0; font-size: 11.5px; color: var(--dim); }
+
+  /* ---- 下: ダイヤル(キャスト / リール兼用) ---- */
+  #dial { left: 50%; bottom: calc(22px + var(--b)); transform: translateX(-50%); display: grid; grid-template-columns: 76px var(--d) 76px; align-items: center; justify-items: center; gap: 10px; }
+  .title #dial, .menu #dial { transform: translate(-50%, 30px); }
+  #knob { position: relative; width: var(--d); height: var(--d); }
+  #gauge { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; filter: drop-shadow(0 0 4px rgba(var(--night), 0.65)); }
+  #gauge path { stroke-linecap: butt; }
+  #gTrack { stroke: var(--dim); stroke-width: 1; } #gFill { stroke: var(--ink); stroke-width: 6; }
+  #gSlack, #gOver { stroke: var(--alert); stroke-width: 3; opacity: 0; transition: opacity 0.4s; }
+  #gHand { stroke: var(--ink); stroke-width: 3; transform-origin: 100px 100px; stroke-linecap: butt; }
+  #gFill, #gHand { opacity: 0; transition: opacity 0.25s, stroke 0.2s; }
+  :is([data-s="charge"], [data-s="fight"]) :is(#gFill, #gHand) { opacity: 1; }
+  [data-s="fight"] :is(#gSlack, #gOver) { opacity: 0.95; }
+  [data-s="charge"] #gFill { stroke: var(--brass); }
+  #gauge.warn #gFill { stroke: var(--brass); } #gauge.danger #gFill, #gauge.danger #gHand { stroke: var(--alert); }
+  #barReady, #barPlay { position: absolute; inset: 14%; display: none; }
+  #barReady.show, #barPlay.show { display: block; }
+  .act {
+    width: 100%; height: 100%; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; touch-action: none;
+    background: radial-gradient(circle at 50% 32%, rgba(28, 52, 64, 0.72), rgba(var(--night), 0.78)); box-shadow: inset 0 0 0 1px rgba(245, 239, 226, 0.34), 0 6px 26px rgba(var(--night), 0.5);
+    transition: transform 0.25s var(--ease), background 0.2s, color 0.2s; text-shadow: none;
   }
-  #tensionWrap.show { display: block; }
-  #tensionLabel { color: #dcecfa; font-size: 11px; text-align: center; margin-bottom: 3px; text-shadow: 0 1px 3px #000; }
-  #tensionBar {
-    height: 16px; border-radius: 8px; background: rgba(0,0,0,0.5);
-    border: 1px solid rgba(255,255,255,0.3); overflow: hidden;
-  }
-  #tensionFill {
-    height: 100%; width: 0%; border-radius: 7px;
-    background: #3ecf6e; transition: width 0.08s linear, background 0.2s;
-  }
-  #tensionFill.warn { background: #ffd24a; }
-  #tensionFill.danger { background: #ff4a3c; }
-  #tensionWrap.danger #tensionBar { animation: shake 0.12s infinite; border-color: #ff6a5c; }
-  @keyframes shake {
-    0%, 100% { transform: translateX(0); } 25% { transform: translateX(-2px); } 75% { transform: translateX(2px); }
-  }
+  .act svg { width: 36%; height: 36%; } .act b { font: 600 15px/1.3 var(--sans); letter-spacing: 0.08em; } .act span { font-size: 11.5px; line-height: 1.3; color: var(--dim); }
+  .act:hover { background: radial-gradient(circle at 50% 32%, rgba(46, 78, 92, 0.78), rgba(var(--night), 0.78)); }
+  .act.on, [data-s="charge"] #btnCast { transform: scale(0.93); background: var(--ink); color: #0a1a24; } .act.on span, [data-s="charge"] #btnCast span { color: #40525c; }
+  .act.on svg { animation: spin 0.55s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .sat { width: 76px; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; line-height: 1.3; transition: opacity 0.3s; }
+  .sat .c { width: 54px; height: 54px; border-radius: 50%; display: grid; place-items: center; background: rgba(var(--night), 0.55); box-shadow: inset 0 0 0 1px rgba(245, 239, 226, 0.34); transition: background 0.15s, color 0.15s, transform 0.2s var(--ease); }
+  .sat kbd { display: block; width: max-content; margin: 4px auto 0; }
+  .sat { text-align: center; } .sat svg { width: 25px; height: 25px; } .sat:hover .c { background: rgba(46, 78, 92, 0.72); } .sat:active .c { background: var(--ink); color: #0a1a24; transform: scale(0.92); }
+  .sat.disabled { opacity: 0.3; pointer-events: none; }
+  #dial > .sat { grid-row: 1; } #btnTackle { grid-column: 1; } #knob { grid-column: 2; grid-row: 1; } #btnLog, #btnTwitch { grid-column: 3; }
+  :is([data-s="ready"], [data-s="charge"]) #btnTwitch, :is([data-s="retrieve"], [data-s="fight"], [data-s="bite"]) #btnLog { display: none; }
+  :is([data-s="charge"], [data-s="fight"]) .sat { opacity: 0; pointer-events: none; }
+  #keyAct { position: absolute; bottom: -4px; left: 50%; transform: translateX(-50%); z-index: 1; }
+  #say { position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); white-space: nowrap; text-align: center; font: 600 34px/1 var(--num); opacity: 0; transition: opacity 0.2s; }
+  #say small { font-size: 17px; margin-left: 4px; color: var(--dim); }
+  :is([data-s="charge"], [data-s="fight"]) #say { opacity: 1; }
+  [data-s="fight"] #say { font: 600 24px/1.2 var(--mincho); letter-spacing: 0.16em; margin-right: -0.16em; }
+  #say.go { color: var(--sea); } #say.no { color: var(--brass); } #say.stop { color: #ff8a6e; }
+  #hint { left: 50%; transform: translateX(-50%); bottom: calc(var(--d) + 40px + var(--b)); width: max-content; max-width: 86vw; text-align: center; font-size: 13.5px; white-space: pre-line; pointer-events: none; }
+  body:is([data-s="charge"], [data-s="fight"]) #hint { bottom: calc(var(--d) + 78px + var(--b)); }
 
   /* ---- 中央メッセージ ---- */
-  #msg {
-    position: absolute; top: 34%; left: 50%; transform: translate(-50%, -50%);
-    color: #fff; font-size: clamp(22px, 6vw, 34px); font-weight: bold; text-align: center;
-    text-shadow: 0 2px 10px rgba(0,0,0,0.75); pointer-events: none;
-    opacity: 0; transition: opacity 0.25s; white-space: pre-line; letter-spacing: 1px;
-  }
-  #msg.show { opacity: 1; }
+  #msg { position: absolute; top: 33%; left: 0; right: 0; transform: translateY(-50%); text-align: center; pointer-events: none; opacity: 0; transition: opacity 0.45s; padding: 26px 16px; text-shadow: var(--sh); }
+  #msg::before { content: ""; position: absolute; inset: -70px 0; z-index: -1; background: radial-gradient(closest-side, rgba(var(--night), 0.66), rgba(var(--night), 0.42) 45%, transparent); }
+  #msg.show { opacity: 1; transition-duration: 0.08s; }
+  #msg b { display: block; font: 600 clamp(38px, 9.5vw, 80px)/1.15 var(--mincho); letter-spacing: 0.18em; margin-right: -0.18em; }
+  #msg span { display: block; font-size: 15px; letter-spacing: 0.08em; color: var(--dim); margin-top: 8px; } #msg span:empty { display: none; }
+  #msg.show b { animation: settle 0.7s var(--ease); }
+  @keyframes settle { from { letter-spacing: 0.7em; margin-right: -0.7em; filter: blur(6px); opacity: 0; } }
+  #msg.hit b { color: #fff; font-size: clamp(54px, 15vw, 124px); font-weight: 700; } #msg.hit.show b { animation: slam 0.45s var(--ease); }
+  @keyframes slam { from { transform: scale(1.7); opacity: 0; filter: blur(4px); } }
+  #msg.bad b { color: #efe2d3; } #msg.bad span { color: #ff9f86; }
 
-  #hint:empty { display: none; }
-  #hint {
-    position: absolute; bottom: calc(120px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
-    color: #eaf4fc; font-size: 12.5px; line-height: 1.55; pointer-events: none; text-align: center;
-    text-shadow: 0 1px 2px rgba(0,0,0,0.6); white-space: pre-line; width: max-content; max-width: 92vw;
-    padding: 5px 14px; border-radius: 14px; background: rgba(4, 18, 31, 0.42); backdrop-filter: blur(4px);
-  }
+  /* ---- アワセ ---- */
+  #strike { position: fixed; inset: 0; display: none; z-index: 30; touch-action: manipulation; background: radial-gradient(circle at center, transparent 18vmin, rgba(var(--night), 0.72) 78vmin); }
+  #strike.show { display: block; } #strike.show::before { content: ""; position: absolute; inset: 0; background: #fff; animation: flash 0.28s ease-out forwards; }
+  @keyframes flash { from { opacity: 0.5; } to { opacity: 0; } }
+  #strike svg { position: absolute; left: 50%; top: 50%; width: 46vmin; height: 46vmin; margin: -23vmin; overflow: visible; filter: drop-shadow(0 0 8px rgba(var(--night), 0.8)); }
+  #strike .t { stroke: var(--ink); stroke-width: 1.4; } #strike .k { stroke: var(--ink); stroke-width: 0.5; opacity: 0.6; }
+  #strike .c { stroke: var(--brass); stroke-width: 2.6; transform-origin: 50px 50px; animation: close 0.85s linear forwards; }
+  @keyframes close { from { transform: scale(2.3); stroke: var(--ink); } 70% { stroke: var(--brass); } to { transform: scale(1); stroke: var(--alert); } }
+  #strike div { position: absolute; left: 0; right: 0; top: calc(50% + 28vmin); text-align: center; text-shadow: var(--sh); }
+  #strike b { display: block; font: 700 clamp(40px, 11vw, 76px)/1.1 var(--mincho); letter-spacing: 0.2em; margin-right: -0.2em; animation: slam 0.3s var(--ease); }
+  #strike span { font-size: 15px; } #strike kbd { font-size: 13px; line-height: 22px; }
 
-  /* ---- キャストゲージ ---- */
-  #powerWrap {
-    position: absolute; bottom: calc(140px + env(safe-area-inset-bottom)); left: 50%;
-    transform: translateX(-50%); width: min(70vw, 300px); display: none;
-  }
-  #powerWrap.show { display: block; }
-  #powerBar {
-    height: 20px; border-radius: 10px; background: rgba(0,0,0,0.55);
-    border: 1px solid rgba(255,255,255,0.35); overflow: hidden;
-  }
-  #powerFill {
-    height: 100%; width: 0%;
-    background: linear-gradient(90deg, #4aa3e8, #3ecf6e 60%, #ffd24a 85%, #ff8a3c);
-  }
-  #powerText { text-align: center; color: #fff; font-size: 12px; margin-top: 4px; text-shadow: 0 1px 3px #000; }
+  /* ---- ボタン(メニュー系) ---- */
+  .btn { min-height: 48px; padding: 0 26px; display: inline-flex; align-items: center; justify-content: center; gap: 12px; font-size: 15px; font-weight: 600; letter-spacing: 0.06em; border-radius: 2px; box-shadow: inset 0 0 0 1px var(--dim); transition: background 0.15s, color 0.15s; }
+  .btn:hover, .btn:focus-visible { background: rgba(245, 239, 226, 0.16); }
+  .btn.pri { background: var(--ink); color: #0b1a24; box-shadow: none; } .btn.pri:hover, .btn.pri:focus-visible { background: var(--brass); }
+  .btn.pri kbd { color: #0b1a24; border-color: rgba(11, 26, 36, 0.5); background: none; }
 
-  /* ---- 下部操作ボタン ---- */
-  #barReady, #barPlay {
-    position: absolute; left: 0; right: 0; bottom: 0;
-    padding: 10px 14px calc(14px + env(safe-area-inset-bottom));
-    display: none; gap: 10px; justify-content: center; align-items: stretch;
-  }
-  #barReady.show, #barPlay.show { display: flex; }
-  #btnCast {
-    flex: 1; max-width: 420px; padding: 20px 0; font-size: 18px;
-    background: linear-gradient(180deg, #2b6ab4, #1d4a86);
-    box-shadow: 0 4px 14px rgba(0, 60, 130, 0.55);
-  }
-  #btnReel {
-    flex: 2; padding: 20px 0; font-size: 18px;
-    background: linear-gradient(180deg, #1d9a56, #14713e);
-    box-shadow: 0 4px 14px rgba(0, 90, 40, 0.5);
-  }
-  #btnReel.on { background: linear-gradient(180deg, #27c06e, #17864a); filter: brightness(1.15); }
-  #btnTwitch {
-    flex: 1; padding: 20px 0; font-size: 15px;
-    background: linear-gradient(180deg, #b08a2a, #7d611c);
-  }
+  /* ---- 釣果 ---- */
+  #result { position: fixed; inset: 0; display: none; z-index: 40; background: linear-gradient(90deg, transparent 36%, rgba(var(--night), 0.76) 78%); }
+  .menu :is(#result, #msg) { visibility: hidden; }
+  #result.show { display: block; animation: fade 0.6s; } @keyframes fade { from { opacity: 0; } }
+  #card { position: absolute; right: calc(max(5vw, 24px) + var(--r)); top: 50%; transform: translateY(-50%); width: min(430px, 42vw); }
+  #result.show #card > * { animation: rise 0.9s var(--ease) backwards; }
+  #card > :nth-child(2) { animation-delay: 0.1s !important; } #card > :nth-child(3) { animation-delay: 0.2s !important; } #card > :nth-child(4) { animation-delay: 0.32s !important; } #card > :nth-child(5) { animation-delay: 0.42s !important; } #card > :nth-child(n+6) { animation-delay: 0.55s !important; }
+  @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
+  #rMeta { font-size: 13px; color: var(--dim); }
+  #rSpecies { font: 600 clamp(36px, 5.2vw, 68px)/1.2 var(--mincho); letter-spacing: 0.06em; white-space: nowrap; }
+  #rSpecies.long { font-size: clamp(30px, 3.7vw, 50px); letter-spacing: 0; }
+  #rDesc { font-size: 13.5px; color: var(--dim); margin-top: 4px; }
+  #rSize { display: flex; align-items: flex-end; gap: 26px; margin-top: min(26px, 3vh); }
+  #rSize .big { font: 600 clamp(64px, 8vw, 104px)/0.86 var(--num); letter-spacing: -0.02em; } #rSize .big small { font-size: 0.28em; margin-left: 0.18em; color: var(--dim); letter-spacing: 0; }
+  #rSize .kv { font-size: 12.5px; color: var(--dim); } #rSize .kv b { display: block; font: 600 25px/1.15 var(--num); color: var(--ink); }
+  #rule { position: relative; height: 46px; margin-top: 14px; border-top: 1px solid var(--dim); }
+  #rule .f { position: absolute; left: 0; top: -2px; height: 3px; background: var(--brass); width: 0; transition: width 1.3s var(--ease) 0.4s; }
+  #rule .s { position: absolute; top: 0; padding: 6px 0 0 6px; font-size: 11.5px; line-height: 1.3; color: var(--dim); border-left: 1px solid var(--dim); white-space: nowrap; } #rule .s.on { color: var(--brass); }
+  #rule .p { position: absolute; top: -13px; width: 1px; height: 13px; background: var(--ink); }
+  #rNews { display: flex; flex-wrap: wrap; gap: 6px 20px; min-height: 24px; } #rNews span { display: none; align-items: center; gap: 8px; font-weight: 600; color: var(--brass); font-size: 14.5px; }
+  #rNews span.show { display: inline-flex; } #rNews span::before { content: ""; width: 7px; height: 7px; background: var(--brass); transform: rotate(45deg); }
+  #rAct { display: flex; gap: 10px; margin-top: min(24px, 3vh); } #btnNext { flex: 1; }
 
-  /* ---- アワセ(フッキング)オーバーレイ ---- */
-  #strike {
-    position: fixed; inset: 0; display: none; z-index: 30;
-    background: radial-gradient(circle, rgba(255,80,40,0.12), rgba(255,40,20,0.3));
-    align-items: center; justify-content: center; flex-direction: column; gap: 8px;
-    touch-action: manipulation;
-  }
-  #strike.show { display: flex; }
-  #strike .big {
-    color: #ffe14a; font-size: clamp(44px, 13vw, 84px); font-weight: 900;
-    text-shadow: 0 0 24px rgba(255, 120, 0, 0.9), 0 3px 6px #000;
-    animation: pulse 0.35s infinite alternate;
-  }
-  #strike .sub { color: #fff; font-size: 15px; text-shadow: 0 1px 4px #000; }
-  @keyframes pulse { from { transform: scale(1); } to { transform: scale(1.12); } }
+  /* ---- タイトル ---- */
+  #title { position: fixed; inset: 0; z-index: 45; opacity: 0; pointer-events: none; visibility: hidden; transition: opacity 0.9s, visibility 0s 0.9s; background: linear-gradient(90deg, rgba(var(--night), 0.78), rgba(var(--night), 0.36) 34%, transparent 62%); }
+  .title #title { opacity: 1; pointer-events: auto; visibility: visible; transition: opacity 1.4s 0.3s, visibility 0s; }
+  #title h1, #load h1 { position: absolute; left: calc(7vw + var(--l)); top: 11vh; height: 78vh; writing-mode: vertical-rl; font: 600 min(10.6vh, 15vw)/1.15 var(--mincho); letter-spacing: 0.17em; white-space: nowrap; text-shadow: 0 0 34px rgba(var(--night), 0.6); }
+  #title nav { position: absolute; left: calc(7vw + min(10.6vh, 15vw) * 1.15 + 5vw + var(--l)); bottom: 12vh; display: flex; flex-direction: column; align-items: flex-start; }
+  #title nav button { position: relative; font-size: 18px; letter-spacing: 0.1em; padding: 9px 0 9px 24px; min-height: 48px; color: rgba(245, 239, 226, 0.84); transition: color 0.2s, padding 0.35s var(--ease); text-shadow: var(--sh); }
+  #title nav button::before { content: ""; position: absolute; left: 2px; top: 50%; width: 8px; height: 8px; margin-top: -4px; background: var(--brass); transform: rotate(45deg) scale(0); transition: transform 0.3s var(--ease); }
+  #title nav button:is(:hover, :focus) { color: #fff; padding-left: 32px; outline: none; } #title nav button:is(:hover, :focus)::before { transform: rotate(45deg) scale(1); }
+  #title .rec { position: absolute; right: calc(var(--edge) + var(--r)); bottom: calc(22px + var(--b)); font-size: 12.5px; color: var(--ink); text-align: right; text-shadow: var(--sh); }
 
-  /* ---- リザルト ---- */
-  #result {
-    position: fixed; inset: 0; display: none; z-index: 40;
-    background: linear-gradient(90deg, transparent 55%, rgba(2, 10, 20, 0.35)); /* 魚を見せるため背景は隠さない */
-    align-items: center; justify-content: flex-end; padding: 20px max(5vw, 20px);
-  }
-  #result.show { display: flex; }
-  @media (max-aspect-ratio: 1/1) {
-    #result { align-items: flex-end; justify-content: center; padding: 12px; background: linear-gradient(180deg, transparent 50%, rgba(2, 10, 20, 0.45)); }
-    #resultCard { padding: 14px 18px calc(14px + env(safe-area-inset-bottom)) !important; }
-    #resultCard .icon { display: none; }
-  }
-  #resultCard {
-    background: linear-gradient(180deg, rgba(13, 44, 72, 0.78), rgba(8, 28, 48, 0.86)); backdrop-filter: blur(10px); width: min(92vw, 340px);
-    border: 1px solid rgba(120, 190, 255, 0.4); border-radius: 18px;
-    padding: 24px 22px calc(20px + env(safe-area-inset-bottom)); text-align: center; color: #dcecfa;
-    box-shadow: 0 10px 40px rgba(0,0,0,0.45);
-  }
-  #resultCard .icon { font-size: 56px; }
-  #resultCard h2 { color: #8fd0ff; font-size: 20px; margin: 6px 0 2px; }
-  #rSpecies { font-size: 24px; color: #ffd479; font-weight: bold; margin: 8px 0 2px; }
-  #rBadge {
-    display: none; margin: 6px auto 0; width: fit-content; padding: 3px 12px; border-radius: 20px;
-    background: #c9312b; color: #fff; font-size: 12px; font-weight: bold;
-  }
-  #rBadge.show { display: block; animation: pulse 0.5s infinite alternate; }
-  #rStats { display: flex; justify-content: center; gap: 18px; margin: 14px 0 6px; }
-  #rStats .k { font-size: 11px; color: #7fa8c9; }
-  #rStats .v { font-size: 20px; color: #fff; font-variant-numeric: tabular-nums; }
-  #rMeta { font-size: 12px; color: #9fc0da; margin-bottom: 16px; }
-  #btnNext { width: 100%; padding: 15px 0; font-size: 16px; background: linear-gradient(180deg, #2b6ab4, #1d4a86); }
+  /* ---- メニュー ---- */
+  #menu { position: fixed; inset: 0; z-index: 50; opacity: 0; pointer-events: none; visibility: hidden; transition: opacity 0.25s, visibility 0s 0.25s; background: linear-gradient(180deg, rgba(var(--night), 0.8), rgba(var(--night), 0.64)); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    display: grid; grid-template-rows: auto 1fr auto; padding: calc(14px + var(--t)) calc(max(5vw, 20px) + var(--r)) calc(14px + var(--b)) calc(max(5vw, 20px) + var(--l)); }
+  .menu #menu { opacity: 1; pointer-events: auto; visibility: visible; transition: opacity 0.25s; }
+  #tabs { display: flex; align-items: center; gap: clamp(18px, 3vw, 40px); border-bottom: 1px solid var(--faint); max-width: 1120px; width: 100%; margin: 0 auto; }
+  #tabs [role="tab"] { font: 600 19px/1 var(--mincho); letter-spacing: 0.1em; min-height: 54px; color: var(--dim); border-bottom: 2px solid transparent; margin-bottom: -1px; transition: color 0.2s; white-space: nowrap; }
+  #tabs [role="tab"]:hover { color: var(--ink); } #tabs [aria-selected="true"] { color: #fff; border-color: var(--brass); }
+  #tabs [role="tab"]:focus-visible { outline: none; background: linear-gradient(0deg, rgba(236, 194, 122, 0.22), transparent); }
+  #btnClose { margin-left: auto; margin-right: -10px; }
+  .pane { display: none; overflow-y: auto; max-width: 1120px; width: 100%; margin: 0 auto; padding: clamp(18px, 4vh, 40px) 4px 20px; scrollbar-width: thin; scrollbar-color: var(--faint) transparent; }
+  .pane.show { display: grid; animation: slide 0.45s var(--ease); } @keyframes slide { from { opacity: 0; transform: translateX(16px); } }
+  .two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px clamp(28px, 5vw, 72px); align-content: start; }
+  .pane h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin-bottom: 10px; } .pane h2:not(:first-child) { margin-top: 28px; }
+  #foot { display: flex; gap: 22px; font-size: 12.5px; color: var(--dim); max-width: 1120px; width: 100%; margin: 0 auto; } #foot kbd { margin-right: 7px; }
+  .lure { width: 100%; display: grid; grid-template-columns: 104px 1fr; gap: 16px; align-items: center; text-align: left; padding: 10px 14px; border-left: 2px solid var(--faint); transition: background 0.15s; }
+  .lure svg { width: 104px; height: 44px; color: var(--dim); } .lure b { display: block; font-size: 15.5px; } .lure span { font-size: 12.5px; color: var(--dim); line-height: 1.5; display: block; }
+  .lure:hover { background: rgba(245, 239, 226, 0.06); } .lure[aria-checked="true"] { background: linear-gradient(90deg, rgba(236, 194, 122, 0.2), transparent); border-color: var(--brass); } .lure[aria-checked="true"] svg { color: var(--ink); }
+  .fld { margin-bottom: 14px; } .fld label { display: flex; justify-content: space-between; align-items: baseline; font-size: 14.5px; } .fld output { font: 600 19px/1 var(--num); color: var(--brass); } .fld p { font-size: 12.5px; color: var(--dim); }
+  input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 34px; background: none; touch-action: pan-x; cursor: pointer; display: block; --f: 50%; }
+  input[type="range"]::-webkit-slider-runnable-track { height: 3px; background: linear-gradient(90deg, var(--ink) var(--f), var(--faint) var(--f)); }
+  input[type="range"]::-moz-range-track { height: 3px; background: linear-gradient(90deg, var(--ink) var(--f), var(--faint) var(--f)); }
+  input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6.5px; background: var(--ink); transform: rotate(45deg); border-radius: 1px; }
+  input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; background: var(--ink); transform: rotate(45deg); border: 0; border-radius: 1px; }
+  input[type="range"]:focus-visible { outline: none; } input[type="range"]:focus-visible::-webkit-slider-thumb { background: var(--brass); box-shadow: 0 0 0 5px rgba(236, 194, 122, 0.3); } input[type="range"]:focus-visible::-moz-range-thumb { background: var(--brass); }
+  #swim { width: 100%; height: auto; margin-bottom: 18px; background: linear-gradient(180deg, rgba(70, 150, 160, 0.26), rgba(20, 50, 66, 0.3)); } #swim text { fill: var(--dim); stroke: none; font: 11px var(--num); }
+  #log { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; align-content: center; }
+  .fish { display: flex; flex-direction: column; padding: 6px 20px 18px; border-left: 1px solid var(--faint); } .fish:first-child { border-left: 0; padding-left: 0; }
+  .fish .pic { height: clamp(110px, 28vh, 260px); display: grid; place-items: center; } .fish svg { width: 100%; height: auto; stroke-width: 1.4; color: var(--ink); }
+  .fish h3 { font: 600 clamp(19px, 2vw, 25px)/1.4 var(--mincho); white-space: nowrap; } .fish .r { font-size: 12.5px; color: var(--dim); } .fish .r .num { font-size: 14px; } .fish p { font-size: 13px; color: var(--dim); margin: 8px 0 12px; }
+  .fish dl { margin-top: auto; display: grid; grid-template-columns: 1fr 1fr; font-size: 12px; color: var(--dim); } .fish dd { font: 600 23px/1.2 var(--num); color: var(--ink); grid-row: 2; } .fish dd small { font-size: 13px; color: var(--dim); margin-left: 2px; }
+  .fish.no svg { color: rgba(245, 239, 226, 0.42); fill: rgba(245, 239, 226, 0.13); } .fish.no h3 { color: var(--dim); }
+  .seg { display: flex; box-shadow: inset 0 0 0 1px var(--faint); border-radius: 2px; } .seg button { flex: 1; min-height: 44px; font-size: 14.5px; color: var(--dim); transition: background 0.15s; } .seg button:hover { color: var(--ink); } .seg [aria-checked="true"] { background: var(--ink); color: #0b1a24; font-weight: 600; } .seg [aria-checked="true"]:hover { color: #0b1a24; }
+  .note { font-size: 12.5px; color: var(--dim); margin-top: 8px; } #btnApply { margin-top: 12px; width: 100%; } #btnApply[hidden] { display: none; }
+  .ops { width: 100%; border-collapse: collapse; font-size: 14px; } .ops td { padding: 8px 0; border-bottom: 1px solid var(--faint); vertical-align: middle; } .ops td:last-child { text-align: right; color: var(--dim); font-size: 13px; }
 
-  /* ---- 設定 ---- */
-  #btnGear {
-    position: absolute; top: calc(8px + env(safe-area-inset-top)); right: 10px;
-    width: 40px; height: 36px; font-size: 17px; background: rgba(6, 22, 38, 0.72);
-    border: 1px solid rgba(120, 190, 255, 0.25); border-radius: 8px; z-index: 20;
-  }
-  #settings {
-    position: absolute; top: calc(50px + env(safe-area-inset-top)); right: 10px; width: 250px;
-    background: rgba(6, 22, 38, 0.92); backdrop-filter: blur(6px);
-    border: 1px solid rgba(120, 190, 255, 0.3); border-radius: 12px;
-    color: #dcecfa; padding: 14px 16px; font-size: 13px; display: none; z-index: 20;
-  }
-  #settings.show { display: block; }
-  .row { margin-bottom: 10px; }
-  .row label { display: flex; justify-content: space-between; margin-bottom: 3px; }
-  .row label .val { color: #ffd479; font-variant-numeric: tabular-nums; }
-  input[type="range"] { width: 100%; height: 30px; accent-color: #4aa3e8; touch-action: pan-x; }
-  select {
-    width: 100%; background: #0b2a44; color: #dcecfa; border: 1px solid #2b5a83;
-    border-radius: 5px; padding: 8px 6px; font-size: 14px;
-  }
-  #btnCam {
-    position: absolute; top: calc(8px + env(safe-area-inset-top)); right: 56px;
-    width: 40px; height: 36px; font-size: 17px; background: rgba(6, 22, 38, 0.72);
-    border: 1px solid rgba(120, 190, 255, 0.25); border-radius: 8px; z-index: 20;
-  }
-  #btnCam.on { background: rgba(40, 110, 170, 0.85); }
-  #perf {
-    position: absolute; left: 10px; top: calc(56px + env(safe-area-inset-top)); z-index: 25;
-    color: #bfe; font: 12px/1.4 ui-monospace, monospace; white-space: pre;
-    background: rgba(0,0,0,0.45); padding: 4px 8px; border-radius: 6px; display: none; pointer-events: none;
-  }
+  /* ---- 観察モード ---- */
+  #fly { left: 50%; transform: translateX(-50%); bottom: calc(24px + var(--b)); font-size: 13px; display: none; gap: 20px; white-space: nowrap; } #fly kbd { margin-right: 4px; } .fly #fly { display: flex; }
+
+  #perf { position: absolute; left: 10px; bottom: 10px; z-index: 25; color: #bfe; font: 12px/1.4 ui-monospace, monospace; white-space: pre; background: rgba(0,0,0,0.5); padding: 4px 8px; display: none; pointer-events: none; }
   #perf.show { display: block; }
-  /* ---- 起動時 ---- */
-  #load { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; text-align: center; background: radial-gradient(circle at 50% 35%, #0c3a55, #04121f 70%); color: #dcecfa; transition: opacity 1.1s ease; }
+  #load { position: fixed; inset: 0; z-index: 60; background: radial-gradient(circle at 70% 40%, #0d3140, #050e15 70%); transition: opacity 1.6s ease; }
   #load.done { opacity: 0; pointer-events: none; }
-  #load b { display: block; font-size: 26px; letter-spacing: 0.32em; margin-right: -0.32em; font-weight: 600; }
-  #load span { display: block; margin-top: 14px; font-size: 12px; color: #7fa8c9; animation: breathe 1.4s infinite alternate; }
-  @keyframes breathe { from { opacity: 0.4; } to { opacity: 1; } }
-  #err {
-    position: fixed; inset: 0; display: none; z-index: 99; background: #04121f; color: #dcecfa;
-    align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 15px; line-height: 1.7;
-  }
+  #load p { position: absolute; right: calc(var(--edge) + var(--r)); bottom: calc(30px + var(--b)); width: min(220px, 50vw); font-size: 13px; color: var(--dim); }
+  #load p::after { content: ""; display: block; height: 1px; margin-top: 10px; background: linear-gradient(90deg, transparent, var(--brass), transparent) no-repeat; background-size: 45% 100%; animation: sweep 1.6s infinite linear; }
+  @keyframes sweep { from { background-position: -90% 0; } to { background-position: 190% 0; } }
+  #err { position: fixed; inset: 0; display: none; z-index: 99; background: #050e15; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 15px; line-height: 1.9; white-space: pre-line; }
   #err.show { display: flex; }
-  body.free #barReady, body.free #barPlay, body.free #hint, body.free #powerWrap { display: none !important; }
+
+  /* ---- 縦画面 ---- */
+  @media (max-aspect-ratio: 1/1) {
+    #range, #foe { width: 58vw; } #depth { top: 26vh; height: 30vh; }
+    #strike svg { width: 62vmin; height: 62vmin; margin: -31vmin; } #strike div { top: calc(50% + 38vmin); }
+    #title { background: linear-gradient(180deg, rgba(var(--night), 0.3), transparent 30% 45%, rgba(var(--night), 0.82)); }
+    #title h1, #load h1 { left: auto; right: calc(9vw + var(--r)); top: calc(9vh + var(--t)); height: auto; font-size: min(8.4vh, 16vw); }
+    #title nav { left: calc(8vw + var(--l)); bottom: calc(9vh + var(--b)); } #title .rec { right: auto; left: calc(8vw + 24px + var(--l)); text-align: left; }
+    #load p { left: 9vw; right: auto; }
+    #result { background: linear-gradient(180deg, transparent 38%, rgba(var(--night), 0.88) 66%); }
+    #card { left: 22px; right: 22px; width: auto; top: auto; bottom: calc(20px + var(--b)); transform: none; }
+    #rSpecies { font-size: 42px; } #rSpecies.long { font-size: 34px; } #rSize .big { font-size: 76px; }
+    #tabs { gap: 20px; } #tabs [role="tab"] { font-size: 17px; }
+    .two { grid-template-columns: minmax(0, 1fr); } #log { grid-template-columns: minmax(0, 1fr); }
+    .fish, .fish:first-child { display: grid; grid-template-columns: 38% 1fr; column-gap: 18px; padding: 14px 0; border-left: 0; border-bottom: 1px solid var(--faint); } .fish .pic { height: auto; grid-row: 1 / 5; } .fish p { margin: 4px 0 8px; }
+  }
+  /* ---- 横持ちスマホ ---- */
+  @media (max-height: 480px) and (min-aspect-ratio: 1/1) {
+    #dial { bottom: calc(10px + var(--b)); } #foe { top: calc(88px + var(--t)); } #depth { top: 25vh; height: 40vh; } #rDesc { display: none; } #rule { margin-top: 8px; } #strike div { top: auto; bottom: 14px; } #strike b { font-size: 34px; }
+    #title nav button { min-height: 44px; padding-top: 4px; padding-bottom: 4px; } .act span { display: none; } #shB { height: 190px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01s !important; transition-duration: 0.01s !important; } #strike .c { animation-duration: 0.85s !important; } }
 </style>
 </head>
-<body>
+<body data-s="ready">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-cast" viewBox="0 0 24 24"><path d="M3.5 20.5 15.5 5M3.5 20.5l2-2.6"/><path d="M15.5 5c3.2-1.8 5 1 5 4.400v5.100"/><path d="M20.500 14.500v2.200a2.300 2.300 0 0 1-4.600 0l1.200 1"/><circle cx="8" cy="16.800" r="1.700"/></symbol>
+  <symbol id="i-reel" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.200"/><path d="M12 9.800V5M10.100 13.100 6 15.500M13.900 13.100l4.100 2.400M17 7l3.500-3.500"/><circle cx="21" cy="3" r="1.400"/></symbol>
+  <symbol id="i-twitch" viewBox="0 0 24 24"><path d="M2.500 15.500 7 8l4 8.500L15.500 6l3 7"/><path d="m21.500 14.500-3 .8-1.900-2.500"/></symbol>
+  <symbol id="i-lure" viewBox="0 0 24 24"><g transform="rotate(-38 12 10)"><path d="M1.500 9.500C6 4.800 15 5 20.500 9.500 15 14 6 14.200 1.500 9.500Z"/><path d="M1.800 10.500-.8 13.200M20.500 9.500l2.600 0"/><circle cx="6" cy="8.800" r=".9"/></g><path d="M13.200 13.200v6a2.300 2.300 0 0 1-4.600 0l1.300 1M13.200 19.200a2.300 2.300 0 0 0 4.600 0l-1.300 1"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.500C9.500 4.800 6.500 4.500 3 5v13.500c3.500-.5 6.500-.2 9 1.500 2.500-1.700 5.500-2 9-1.500V5c-3.500-.5-6.500-.2-9 1.500ZM12 6.500V20"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24"><path d="M3 8.500V4.500h4M17 4.500h4v4M21 15.500v4h-4M7 19.500H3v-4"/><circle cx="12" cy="12" r="3.600"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m5.500 5.500 13 13M18.500 5.500l-13 13"/></symbol>
+  <path id="fbody" d="M6 55C22 42 52 28 92 24l10-19 9 8 9-4 8 8 9-1 13 8 12-14 32 19c18 5 30 9 42 13l50-23c-8 20-8 42 0 62l-50-20c-12 5-20 8-30 10l-20 18-10-13c-16 3-30 4-44 4l-14 13-10-13C70 78 28 70 6 55Z"/>
+  <symbol id="i-fish0" viewBox="0 0 300 104"><use href="#fbody"/></symbol>
+  <symbol id="i-fish" viewBox="0 0 300 104"><use href="#fbody"/><g class="in"><path d="M6 55c8 0 16 1 23 4M66 33c10 12 10 30 0 44M92 24c26-3 70 2 102 5M84 58c10-4 22-4 32 2-8 8-22 8-32-2Z"/><path d="M74 48c50-8 110-4 162 0" stroke-dasharray="3 5"/><circle cx="37" cy="46" r="4"/></g></symbol>
+</defs></svg>
 <canvas id="app"></canvas>
+<div class="shade" id="shT"></div><div class="shade" id="shB"></div><div id="alarm"></div>
 
-<div id="hud">
-  <div class="chip"><span class="k">距離</span><span class="v" id="hDist">- m</span></div>
-  <div class="chip"><span class="k">深度</span><span class="v" id="hDepth">- m</span></div>
-  <div class="chip"><span class="k">釣果</span><span class="v" id="hCatch">0 匹</span></div>
+<header id="place" class="hud"><h1>深海の入り江</h1><p>本日の釣果<b id="hCatch">0</b>匹<i>自己記録<b id="hBest">-</b>cm</i></p></header>
+
+<div id="range" class="hud">
+  <div class="v"><span id="hDist">0.0</span><small>m</small></div>
+  <div class="rail"><i id="hDistM"></i></div>
+  <div class="ends"><span>岸</span><span class="num">40 m</span></div>
+</div>
+<div id="foe" class="hud"><div class="n" id="foeN"></div><div class="bar"><i id="foeF"></i></div></div>
+
+<div id="depth" class="hud"><div class="cap">深度</div><div class="scale"></div><div class="bed" id="dBed"></div><div class="aim" id="dAim"></div><div class="mk" id="dMk"><span><b id="hDepth">0.0</b> <small>m</small></span></div></div>
+
+<div id="tools" class="hud keep">
+  <button class="ico" id="btnCam" aria-label="観察モード" title="観察モード (F)"><svg><use href="#i-cam"/></svg></button>
+  <button class="ico" id="btnGear" aria-label="メニュー" title="メニュー (Esc)"><svg><use href="#i-menu"/></svg></button>
 </div>
 
-<div id="tensionWrap">
-  <div id="tensionLabel">ライン テンション</div>
-  <div id="tensionBar"><div id="tensionFill"></div></div>
+<div id="hint" class="hud"></div>
+<div id="dial" class="hud">
+  <button class="sat" id="btnTackle"><span class="c"><svg><use href="#i-lure"/></svg></span><span>タックル <kbd>T</kbd></span></button>
+  <div id="knob">
+    <svg id="gauge" viewBox="0 0 200 200" aria-hidden="true">
+      <g id="gTicks" stroke-width="1"></g>
+      <path id="gTrack" pathLength="100" d="M20.330 146A92 92 0 1 1 179.670 146"/>
+      <path id="gSlack" pathLength="100" stroke-dasharray="10 200" d="M20.330 146A92 92 0 1 1 179.670 146"/>
+      <path id="gOver" pathLength="100" stroke-dasharray="0 78 22 200" d="M20.330 146A92 92 0 1 1 179.670 146"/>
+      <path id="gFill" pathLength="100" stroke-dasharray="0 200" d="M20.330 146A92 92 0 1 1 179.670 146"/>
+      <path id="gHand" d="M100 15V1"/>
+    </svg>
+    <div id="say"></div>
+    <div id="barReady"><button class="act" id="btnCast"><svg><use href="#i-cast"/></svg><b>キャスト</b><span>長押し</span></button></div>
+    <div id="barPlay"><button class="act" id="btnReel"><svg><use href="#i-reel"/></svg><b>巻く</b><span>長押し</span></button></div>
+    <kbd id="keyAct">SPACE</kbd>
+  </div>
+  <button class="sat" id="btnLog"><span class="c"><svg><use href="#i-book"/></svg></span><span>図鑑 <kbd>L</kbd></span></button>
+  <button class="sat" id="btnTwitch"><span class="c"><svg><use href="#i-twitch"/></svg></span><span>トゥイッチ <kbd>X</kbd></span></button>
 </div>
+<div id="fly" class="hud keep"><span class="keyonly"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>移動</span><span class="keyonly"><kbd>Q</kbd><kbd>E</kbd>下降・上昇</span><span class="keyonly"><kbd>Shift</kbd>加速</span><span class="keyonly"><kbd>F</kbd>終了</span></div>
 
-<div id="msg"></div>
-<div id="hint"></div>
-
-<div id="powerWrap">
-  <div id="powerBar"><div id="powerFill"></div></div>
-  <div id="powerText">パワー 0%</div>
-</div>
-
-<div id="barReady" class="show">
-  <button id="btnCast">🎣 長押しでキャスト</button>
-</div>
-<div id="barPlay">
-  <button id="btnReel">🌀 リール(長押し)</button>
-  <button id="btnTwitch">⚡ トゥイッチ</button>
-</div>
+<div id="msg" role="status"><b></b><span></span></div>
 
 <div id="strike">
-  <div class="big">アワセ!!</div>
-  <div class="sub">画面をタップ!</div>
+  <svg viewBox="0 0 100 100" aria-hidden="true"><circle class="k" cx="50" cy="50" r="45"/><circle class="t" cx="50" cy="50" r="40"/><path class="t" d="M50 6v8M50 86v8M6 50h8M86 50h8"/><circle class="c" cx="50" cy="50" r="40"/></svg>
+  <div><b>アワセろ</b><span>輪が閉じる前にタップ <kbd>SPACE</kbd></span></div>
 </div>
 
-<div id="result">
-  <div id="resultCard">
-    <div class="icon">🎉</div>
-    <h2>キャッチ!</h2>
-    <div id="rSpecies">スズキ</div>
-    <div id="rBadge">🏆 自己記録更新!</div>
-    <div id="rStats">
-      <div><div class="k">サイズ</div><div class="v" id="rLen">- cm</div></div>
-      <div><div class="k">重さ</div><div class="v" id="rWeight">- kg</div></div>
-      <div><div class="k">自己記録</div><div class="v" id="rBest">- cm</div></div>
-    </div>
+<section id="result" aria-label="釣果">
+  <div id="card">
     <div id="rMeta"></div>
-    <button id="btnNext">次のキャストへ 🎣</button>
+    <div id="rSpecies"></div>
+    <div id="rDesc"></div>
+    <div id="rSize"><div class="big"><span id="rLen">0</span><small>cm</small></div><div class="kv">重さ<b id="rWeight"></b></div><div class="kv">自己記録<b id="rBest"></b></div></div>
+    <div id="rule"><div class="f" id="rFill"></div><div class="p" id="rPrev"></div></div>
+    <div id="rNews"><span id="rBadge">自己記録を更新</span><span id="rNew">図鑑に登録</span></div>
+    <div id="rAct"><button class="btn pri" id="btnNext">次のキャストへ <kbd>SPACE</kbd></button><button class="btn" id="btnLog2">図鑑</button></div>
   </div>
-</div>
+</section>
 
-<button id="btnGear" aria-label="設定">⚙</button>
-<div id="settings">
-  <div class="row">
-    <label>リトリーブ速度 <span class="val" id="vSpeed">1.3 m/s</span></label>
-    <input type="range" id="speed" min="0.5" max="2.4" step="0.1" value="1.3">
-  </div>
-  <div class="row">
-    <label>潜行レンジ(リップ) <span class="val" id="vRange">1.5 m</span></label>
-    <input type="range" id="range" min="0.3" max="3.5" step="0.1" value="1.5">
-  </div>
-  <div class="row">
-    <label>アクション強さ <span class="val" id="vWobble">60%</span></label>
-    <input type="range" id="wobble" min="0" max="100" step="5" value="60">
-  </div>
-  <div class="row">
-    <label>ルアータイプ</label>
-    <select id="type">
-      <option value="floating" selected>フローティング</option>
-      <option value="suspend">サスペンド</option>
-      <option value="sinking">シンキング</option>
-    </select>
-  </div>
-  <div class="row">
-    <label>画質(再読み込みします)</label>
-    <select id="quality">
-      <option value="auto">自動</option>
-      <option value="low">低</option>
-      <option value="mid">中</option>
-      <option value="high">高</option>
-      <option value="ultra">最高</option>
-    </select>
-  </div>
-</div>
+<section id="title" aria-label="タイトル">
+  <h1>深海の入り江</h1>
+  <nav><button id="tStart">釣りを始める</button><button id="tLog">釣果図鑑</button><button id="tSet">設定と操作</button></nav>
+  <p class="rec" id="tRec"></p>
+</section>
 
-<button id="btnCam" aria-label="フリーカメラ">🎥</button>
+<section id="menu" role="dialog" aria-label="メニュー">
+  <div id="tabs" role="tablist">
+    <kbd>Q</kbd><button role="tab" data-t="tackle">タックル</button><button role="tab" data-t="log">図鑑</button><button role="tab" data-t="set">設定</button><kbd>E</kbd>
+    <button class="ico" id="btnClose" aria-label="閉じる"><svg><use href="#i-close"/></svg></button>
+  </div>
+  <div class="pane two" id="tackle">
+    <div>
+      <h2>ルアー</h2>
+      <div id="lures" role="radiogroup" aria-label="ルアー"></div>
+    </div>
+    <div>
+      <h2>泳ぎ方</h2>
+      <svg id="swim" viewBox="0 0 480 150" role="img" aria-label="ルアーの泳ぐ深さと動き"><g id="swG"></g><path id="swP" stroke="#ecc27a" stroke-width="2"/></svg>
+      <div class="fld"><label for="speed">巻く速さ <output id="vSpeed"></output></label><input type="range" id="speed" min="0.5" max="2.4" step="0.1" value="1.3"><p>1.0〜1.6 m/s に魚がよく反応します</p></div>
+      <div class="fld"><label for="range_">潜る深さ <output id="vRange"></output></label><input type="range" id="range_" min="0.3" max="3.5" step="0.1" value="1.5"><p>魚と同じ深さを通すと気づかれやすくなります</p></div>
+      <div class="fld"><label for="wobble">動きの強さ <output id="vWobble"></output></label><input type="range" id="wobble" min="0" max="100" step="5" value="60"><p>強いほど魚が反応しやすくなります</p></div>
+    </div>
+  </div>
+  <div class="pane" id="log"></div>
+  <div class="pane two" id="set">
+    <div>
+      <h2>画質</h2>
+      <div class="seg" id="quality" role="radiogroup" aria-label="画質"></div>
+      <p class="note">「自動」は端末に合わせて選びます。重いときは解像度を自動で下げます。</p>
+      <button class="btn pri" id="btnApply" hidden>再読み込みして適用</button>
+      <h2>音と振動</h2>
+      <div class="fld"><label for="vol">音量 <output id="vVol"></output></label><input type="range" id="vol" min="0" max="100" step="5" value="80"></div>
+      <div class="seg" id="vibe" role="radiogroup" aria-label="振動"></div>
+    </div>
+    <div>
+      <h2>操作</h2>
+      <table class="ops"><tbody>
+        <tr><td>キャスト</td><td>長押しで力をためて離す <kbd>SPACE</kbd></td></tr>
+        <tr><td>巻く</td><td>長押し <kbd>SPACE</kbd></td></tr>
+        <tr><td>トゥイッチ</td><td>巻く合間に押して誘う <kbd>X</kbd></td></tr>
+        <tr><td>アワセ</td><td>食いついたら画面をタップ <kbd>SPACE</kbd></td></tr>
+        <tr><td>視点</td><td>ドラッグで回転、ピンチかホイールで拡大</td></tr>
+        <tr><td>観察モード</td><td>画面右上のアイコン <kbd>F</kbd></td></tr>
+        <tr><td>メニュー</td><td>画面右上のアイコン <kbd>ESC</kbd></td></tr>
+      </tbody></table>
+    </div>
+  </div>
+  <div id="foot"><span class="keyonly"><kbd>↑</kbd><kbd>↓</kbd>選択</span><span class="keyonly"><kbd>←</kbd><kbd>→</kbd>調整</span><span class="keyonly"><kbd>ESC</kbd>戻る</span></div>
+</section>
+
 <div id="perf"></div>
-<div id="load"><div><b>深海の入り江</b><span>海を描いています…</span></div></div>
+<div id="load"><h1>深海の入り江</h1><p>海を描いています</p></div>
 <div id="err"></div>
 
 <script type="module">
@@ -381,13 +476,12 @@ const QS = {
 
 // ================================================================ UI
 const ui = {
-  speed: $('speed'), range: $('range'), wobble: $('wobble'), type: $('type'),
-  msg: $('msg'), hint: $('hint'), hDist: $('hDist'), hDepth: $('hDepth'), hCatch: $('hCatch'),
-  tensionWrap: $('tensionWrap'), tensionFill: $('tensionFill'),
-  powerWrap: $('powerWrap'), powerFill: $('powerFill'), powerText: $('powerText'),
-  barReady: $('barReady'), barPlay: $('barPlay'),
-  btnCast: $('btnCast'), btnReel: $('btnReel'), btnTwitch: $('btnTwitch'),
-  quality: $('quality'), strike: $('strike'), result: $('result'), perf: $('perf'), cam: $('btnCam'),
+  speed: $('speed'), range: $('range_'), wobble: $('wobble'), vol: $('vol'),
+  msg: $('msg'), msgA: $('msg').children[0], msgB: $('msg').children[1], hint: $('hint'), say: $('say'), alarm: $('alarm'),
+  hDist: $('hDist'), hDistM: $('hDistM'), hDepth: $('hDepth'), dMk: $('dMk'), dBed: $('dBed'), dAim: $('dAim'), hCatch: $('hCatch'), hBest: $('hBest'),
+  foeN: $('foeN'), foeF: $('foeF'), gauge: $('gauge'), gFill: $('gFill'), gHand: $('gHand'),
+  barReady: $('barReady'), barPlay: $('barPlay'), btnCast: $('btnCast'), btnReel: $('btnReel'), btnTwitch: $('btnTwitch'),
+  strike: $('strike'), result: $('result'), perf: $('perf'), cam: $('btnCam'),
 };
 function fail(t) { const e = $('err'); e.textContent = t; e.classList.add('show'); }
 
@@ -1938,9 +2032,12 @@ function drawList(ps, di, pi) { const D = DRAWS[di]; for (let k = 0; k < D.n; k+
 const slot = (i) => [i * 256]; const SLOT = []; for (let i = 0; i < PVN; i++) SLOT.push(slot(i));
 PVF[4 * 64 + 16] = 1; PVF[5 * 64 + 17] = 1; PVF[6 * 64 + 16] = 1;
 // ================================================================ サウンド(WebAudio, イベント時のみ)
-let AC = null;
+let AC = null, MG = null;
+const opt = { vol: 80, vibe: 1, speed: 1.3, range: 1.5, wobble: 60, type: 'floating' };
+try { Object.assign(opt, JSON.parse(localStorage.getItem('fishing.opt') || '{}')); } catch (e) { /* 既定値 */ }
+const setVol = () => { if (MG) MG.gain.value = Math.pow(opt.vol / 80, 1.6); };
 function initAudio() {
-  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* 無音 */ } }
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); MG = AC.createGain(); MG.connect(AC.destination); setVol(); } catch (e) { /* 無音 */ } }
   if (AC && AC.state === 'suspended') AC.resume();
 }
 document.addEventListener('pointerdown', initAudio, { once: true });
@@ -1950,7 +2047,7 @@ function beep(freq, dur = 0.12, type = 'square', gain = 0.15, delay = 0) {
   const t0 = AC.currentTime + delay, o = AC.createOscillator(), g = AC.createGain();
   o.type = type; o.frequency.value = freq;
   g.gain.setValueAtTime(gain, t0); g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-  o.connect(g).connect(AC.destination); o.start(t0); o.stop(t0 + dur);
+  o.connect(g).connect(MG); o.start(t0); o.stop(t0 + dur);
 }
 let noiseBuf = null;
 function noiseBurst(gain = 0.2) {
@@ -1959,7 +2056,7 @@ function noiseBurst(gain = 0.2) {
     const n = Math.floor(AC.sampleRate * 0.3); noiseBuf = AC.createBuffer(1, n, AC.sampleRate);
     const d = noiseBuf.getChannelData(0); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
   }
-  const s = AC.createBufferSource(), g = AC.createGain(); s.buffer = noiseBuf; g.gain.value = gain; s.connect(g).connect(AC.destination); s.start();
+  const s = AC.createBufferSource(), g = AC.createGain(); s.buffer = noiseBuf; g.gain.value = gain; s.connect(g).connect(MG); s.start();
 }
 const snd = {
   splash: () => noiseBurst(0.25),
@@ -1967,19 +2064,30 @@ const snd = {
   hit: () => { beep(660, 0.1, 'sawtooth', 0.18); beep(990, 0.14, 'sawtooth', 0.18, 0.1); },
   catch: () => { [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.16, 'triangle', 0.2, i * 0.12)); },
   lost: () => beep(180, 0.4, 'sawtooth', 0.2),
+  uiMove: () => beep(1250, 0.035, 'sine', 0.035), uiOk: () => { beep(620, 0.07, 'sine', 0.07); beep(930, 0.12, 'sine', 0.06, 0.05); },
   reelIn: () => beep(1400, 0.03, 'sine', 0.04),
 };
-const vib = (p) => { try { navigator.vibrate && navigator.vibrate(p); } catch (e) { /* 非対応 */ } };
+const vib = (p) => { try { opt.vibe && navigator.vibrate && navigator.vibrate(p); } catch (e) { /* 非対応 */ } };
 
 // ================================================================ UI 文字列キャッシュ(毎フレームの文字列生成を避ける)
-const PCT = [], MTXT = [], POWTXT = [];
-for (let i = 0; i <= 100; i++) { PCT.push(i + '%'); POWTXT.push(`パワー ${i}% (約 ${(8 + i * 0.26).toFixed(0)} m)`); }
-for (let i = 0; i <= 600; i++) MTXT.push((i / 10).toFixed(1) + ' m');
-const lastUI = { dist: -1, depth: -1, ten: -1, pow: -1, tcls: -1, hint: null };
-function hint(t) { if (lastUI.hint !== t) { lastUI.hint = t; ui.hint.textContent = t; } }
+const PCT = [], MTXT = [], DASH = [], ROT = [], CASTH = [];
+for (let i = 0; i <= 100; i++) { PCT.push(i + '%'); DASH.push(i + ' 200'); ROT.push(`rotate(${(i * 2.4 - 120).toFixed(1)}deg)`); CASTH.push(`${(8 + i * 0.26).toFixed(0)}<small>m</small>`); }
+for (let i = 0; i <= 600; i++) MTXT.push((i / 10).toFixed(1));
+const lastUI = { dist: -1, depth: -1, bed: -1, ten: -1, pow: -1, sta: -1, tcls: -1, hint: null, say: null, st: null };
+let hintAnim = null;
+const HFADE = [{ opacity: 0 }, { opacity: 1, offset: 0.06 }, { opacity: 1, offset: 0.88 }, { opacity: 0 }];
+function hint(t) { // 出したあと自然に消える操作案内
+  if (lastUI.hint === t) return;
+  lastUI.hint = t; ui.hint.textContent = t; if (hintAnim) hintAnim.cancel();
+  hintAnim = t ? ui.hint.animate(HFADE, { duration: 9000, fill: 'forwards' }) : null;
+}
 let msgTimer = 0;
-function msg(t, dur = 1600) { ui.msg.textContent = t; ui.msg.classList.add('show'); msgTimer = dur / 1000; }
-const H_RUN = '🏃 走ってる! 巻くのを我慢!', H_REEL = '✅ 今だ! 巻け巻け!';
+function msg(t, dur = 1600, kind = '') {
+  const i = t.indexOf('\n'); ui.msgA.textContent = i < 0 ? t : t.slice(0, i); ui.msgB.textContent = i < 0 ? '' : t.slice(i + 1);
+  ui.msg.className = kind; void ui.msg.offsetWidth; ui.msg.classList.add('show'); msgTimer = dur / 1000;
+}
+function setGauge(i) { ui.gFill.setAttribute('stroke-dasharray', DASH[i]); ui.gHand.style.transform = ROT[i]; }
+function say(t, cls) { if (lastUI.say !== t) { lastUI.say = t; ui.say.innerHTML = t; ui.say.className = cls; } }
 
 // ================================================================ ゲーム状態
 const ROD_BASE_X = -1.1, ROD_BASE_Y = 0.55, ROD_LEN = 2.4, MAX_LINE = 40;
@@ -2006,53 +2114,49 @@ function randomWaypoint(f) {
   f.wy = Math.max(floorAt(f.wx, f.wz) + 0.3, -(0.5 + Math.random() * 3.5));
 }
 
-const bars = { r: null, p: null, tw: null, tn: null };
+const bars = { r: null, p: null, tw: null };
 function setBars() {
   const s = G.state;
-  const r = s === 'ready' || s === 'charge', p = s === 'retrieve' || s === 'fight' || s === 'bite', tw = s !== 'retrieve', tn = s === 'fight';
+  if (lastUI.st !== s) { lastUI.st = s; document.body.dataset.s = s; if (s !== 'fight') { ui.alarm.classList.remove('on'); ui.gauge.setAttribute('class', ''); lastUI.tcls = -1; } }
+  const r = s === 'ready' || s === 'charge' || s === 'flying', p = s === 'retrieve' || s === 'fight' || s === 'bite', tw = s !== 'retrieve';
   if (bars.r !== r) { bars.r = r; ui.barReady.classList.toggle('show', r); }
   if (bars.p !== p) { bars.p = p; ui.barPlay.classList.toggle('show', p); }
   if (bars.tw !== tw) { bars.tw = tw; ui.btnTwitch.classList.toggle('disabled', tw); }
-  if (bars.tn !== tn) { bars.tn = tn; ui.tensionWrap.classList.toggle('show', tn); }
 }
 function splash(x, z, s) { G.splX = x; G.splZ = z; G.splAge = 0; G.splS = s; }
 function toReady(text) {
   G.state = 'ready'; G.vx = G.vy = G.twitch = 0; G.reeling = false;
   ui.btnReel.classList.remove('on');
   setBars();
-  hint(text || 'ボタンを長押しでパワーをため、離してキャスト!');
+  hint(text || 'ボタンを長押しして力をため、離して投げる');
 }
 function toRetrieve() {
   G.state = 'retrieve';
   orbit.yaw = Math.atan2(-2.4, -3.2); orbit.pitch = 0.12; orbit.dist = 4.0;
   orbit.tx = G.px; orbit.ty = G.py; orbit.tz = G.pz; orbit.snap = true;
   setBars();
-  hint('リール長押しで巻く / トゥイッチで誘う\nドラッグ: 視点回転 ・ ピンチ: ズーム');
+  hint('長押しで巻き、トゥイッチで誘う\nドラッグで視点を回せます');
 }
 function startCharge() {
-  if (G.state !== 'ready') return;
+  if (G.state !== 'ready' || UI.title || UI.menu) return;
   G.state = 'charge'; G.power = 0; G.powerDir = 1;
-  ui.powerWrap.classList.add('show'); setBars();
-  hint('離した瞬間のパワーで飛距離が決まる!');
+  lastUI.pow = -1; setBars(); hint('離したときの力で飛距離が決まる');
 }
 function releaseCast() {
   if (G.state !== 'charge') return;
-  ui.powerWrap.classList.remove('show');
   G.castDist = 8 + G.power * 0.26; G.state = 'flying'; G.flightT = 0; G.x0 = G.px; G.y0 = G.py;
   G.flightDur = 0.9 + G.castDist * 0.035; G.flightPeak = 1.5 + G.power * 0.035;
   setBars(); hint('');
-  msg(`キャスト! ${G.castDist.toFixed(0)} m`, 1200);
 }
-ui.btnCast.addEventListener('pointerdown', (e) => { e.preventDefault(); startCharge(); });
-addEventListener('pointerup', releaseCast);
-addEventListener('pointercancel', releaseCast);
+let actPtr = -1;
+ui.btnCast.addEventListener('pointerdown', (e) => { e.preventDefault(); actPtr = e.pointerId; startCharge(); });
 function setReel(on) {
   if (on && !(G.state === 'retrieve' || G.state === 'fight')) return;
   G.reeling = on; ui.btnReel.classList.toggle('on', on);
 }
-ui.btnReel.addEventListener('pointerdown', (e) => { e.preventDefault(); setReel(true); });
-addEventListener('pointerup', () => setReel(false));
-addEventListener('pointercancel', () => setReel(false));
+ui.btnReel.addEventListener('pointerdown', (e) => { e.preventDefault(); actPtr = e.pointerId; setReel(true); });
+const actUp = (e) => { if (e.pointerId === actPtr) { actPtr = -1; releaseCast(); setReel(false); } };
+addEventListener('pointerup', actUp); addEventListener('pointercancel', actUp);
 ui.btnTwitch.addEventListener('pointerdown', (e) => { e.preventDefault(); if (G.state === 'retrieve') G.twitch = 1; });
 ui.strike.addEventListener('pointerdown', (e) => { e.preventDefault(); hookAttempt(); });
 
@@ -2064,11 +2168,11 @@ function hookAttempt() {
   if (G.state !== 'bite') return;
   ui.strike.classList.remove('show');
   if (Math.random() < 0.92) enterFight(G.biteFish);
-  else { msg('すっぽ抜けた…!', 1600); snd.lost(); fleeFish(G.biteFish); G.biteFish = null; G.state = 'retrieve'; setBars(); }
+  else { msg('すっぽ抜けた\n針がかりが浅かった', 1800, 'bad'); snd.lost(); fleeFish(G.biteFish); G.biteFish = null; G.state = 'retrieve'; setBars(); }
 }
 function missBite() {
   ui.strike.classList.remove('show');
-  msg('アワセが遅い!\n逃げられた…', 1800); snd.lost();
+  msg('逃げられた\nアワセが遅れた', 1800, 'bad'); snd.lost();
   fleeFish(G.biteFish); G.biteFish = null; G.state = 'retrieve'; setBars();
 }
 function fleeFish(f) {
@@ -2080,45 +2184,38 @@ function enterFight(f) {
   G.state = 'fight'; G.biteFish = null; f.st = 'hooked';
   FT.fish = f; FT.dist = Math.max(3, G.px); FT.tension = 30; FT.staminaMax = FT.stamina = 4 + s * 14;
   FT.run = true; FT.modeT = 1.4 + Math.random(); FT.slackT = 0; FT.pull = 0.9 + s * 1.6; FT.zPhase = Math.random() * 10;
-  msg('HIT!!', 1200); snd.hit(); vib([60, 40, 120]); splash(f.x, f.z, 1.5); setBars();
-  hint('魚が走ったら巻くのを我慢!\nテンションが赤でラインブレイク');
+  const ti = tierOf(Math.round(s * 100)); ui.foeN.textContent = ['軽い手応え', '確かな手応え', '重い手応え', '大物の手応え'][ti]; lastUI.sta = -1; lastUI.ten = -1; say('', '');
+  msg('HIT', 1100, 'hit'); snd.hit(); vib([60, 40, 120]); splash(f.x, f.z, 1.5); setBars();
+  hint('魚が走る間は巻かずに耐える\n張りが赤い範囲を越えると糸が切れる');
 }
 function endFightEscape(t) {
   const f = FT.fish; fleeFish(f);
   G.px = f.x; G.py = Math.min(-0.05, f.y); G.pz = 0; FT.fish = null;
-  msg(t, 2000); snd.lost(); vib(200); toRetrieve();
+  msg(t, 2000, 'bad'); snd.lost(); vib(200); toRetrieve();
 }
 function endFightBreak() {
   fleeFish(FT.fish); FT.fish = null;
-  msg('ラインブレイク!!\nルアーをロストした…', 2200); snd.lost(); vib([80, 60, 300]);
-  toReady('新しいルアーを結んだ。もう一度キャスト!');
+  msg('糸が切れた\nルアーを失った', 2200, 'bad'); snd.lost(); vib([80, 60, 300]);
+  toReady('新しいルアーを結びました');
 }
 function endFightLanded() {
   const f = FT.fish;
   G.catches++;
   const lenCm = Math.round(f.size * 100), weight = (Math.pow(f.size, 3) * 10).toFixed(1);
-  const species = lenCm < 40 ? 'セイゴ' : lenCm < 60 ? 'フッコ' : lenCm < 80 ? 'スズキ' : 'ランカーシーバス';
-  const isBest = lenCm > G.best;
-  if (isBest) { G.best = lenCm; try { localStorage.setItem('fishing.best', String(lenCm)); } catch (e) { /* 保存不可 */ } }
-  $('rSpecies').textContent = species; $('rLen').textContent = lenCm + ' cm'; $('rWeight').textContent = weight + ' kg';
-  $('rBest').textContent = G.best + ' cm'; $('rBadge').classList.toggle('show', isBest);
-  $('rMeta').textContent = `本日の釣果: ${G.catches} 匹`; ui.hCatch.textContent = G.catches + ' 匹';
+  showCatch(lenCm, weight);
   f.phase = 0; f.amp = 0.05; splash(1.0, 0, 2);
   snd.catch(); vib([50, 50, 50, 50, 200]);
-  ui.result.classList.add('show'); G.state = 'result'; setBars(); hint(''); ui.hint.textContent = '';
+  ui.result.classList.add('show'); G.state = 'result'; msgTimer = 0; ui.msg.classList.remove('show'); setBars(); hint('');
 }
-$('btnNext').addEventListener('click', () => {
+function nextCast() {
+  if (G.state !== 'result') return;
   ui.result.classList.remove('show');
   if (FT.fish) { spawnFish(FT.fish, true); FT.fish = null; }
   toReady();
-});
-$('btnGear').addEventListener('click', () => $('settings').classList.toggle('show'));
-const sv = { speed: 1.3, range: 1.5, wobble: 0.6, type: 0.22 };
+}
+$('btnNext').addEventListener('click', nextCast);
 const BUOY = { floating: 0.22, suspend: 0, sinking: -0.13 };
-ui.speed.addEventListener('input', () => { sv.speed = +ui.speed.value; $('vSpeed').textContent = sv.speed.toFixed(1) + ' m/s'; });
-ui.range.addEventListener('input', () => { sv.range = +ui.range.value; $('vRange').textContent = sv.range.toFixed(1) + ' m'; });
-ui.wobble.addEventListener('input', () => { sv.wobble = +ui.wobble.value / 100; $('vWobble').textContent = ui.wobble.value + '%'; });
-ui.type.addEventListener('change', () => { sv.type = BUOY[ui.type.value]; });
+const sv = { speed: +opt.speed, range: +opt.range, wobble: opt.wobble / 100, type: BUOY[opt.type] ?? 0.22 };
 
 // ================================================================ 更新
 function updateRetrieve(dt) {
@@ -2130,7 +2227,7 @@ function updateRetrieve(dt) {
   G.vy = clamp(G.vy, -0.8, 0.5);
   G.px -= G.vx * dt; G.py += G.vy * dt;
   G.py = clamp(G.py, floorAt(G.px, G.pz) - 0.35, -0.02);
-  if (G.px < 1.0) { toReady('ルアーを回収した。次のキャストへ!'); return; }
+  if (G.px < 1.0) { toReady('ルアーを回収しました'); return; }
   const sf = Math.min(1, speed / 1.2), ph = PI2 * (2.0 + speed * 2.8) * G.time;
   G.lroll = sv.wobble * sf * 0.55 * Math.sin(ph);
   G.lyaw = Math.PI + sv.wobble * sf * 0.3 * Math.sin(ph + 1.57) + G.twitch * 0.9 * Math.sin(G.time * 31);
@@ -2195,7 +2292,7 @@ function updateCharge(dt) {
   if (G.power >= 100) { G.power = 100; G.powerDir = -1; }
   if (G.power <= 0) { G.power = 0; G.powerDir = 1; }
   const pi = Math.round(G.power);
-  if (pi !== lastUI.pow) { lastUI.pow = pi; ui.powerFill.style.width = PCT[pi]; ui.powerText.textContent = POWTXT[pi]; }
+  if (pi !== lastUI.pow) { lastUI.pow = pi; setGauge(pi); say(CASTH[pi], ''); }
   G.rodAng += (0.35 - G.power * 0.011 - G.rodAng) * Math.min(1, dt * 7); // 振りかぶり
 }
 function updateFlying(dt) {
@@ -2237,7 +2334,7 @@ function updateFight(dt) {
   const target = G.reeling ? (f.run ? 70 + fish.size * 55 : 42) : (f.run ? 30 : 5);
   f.tension += (target - f.tension) * Math.min(1, dt * 1.6);
   if (f.tension >= 100) { endFightBreak(); return; }
-  if (f.tension < 10) { f.slackT += dt; if (f.slackT > 3) { endFightEscape('ラインがたるんで\nフックが外れた…'); return; } } else f.slackT = 0;
+  if (f.tension < 10) { f.slackT += dt; if (f.slackT > 3) { endFightEscape('針が外れた\n糸がたるみすぎた'); return; } } else f.slackT = 0;
   f.dist = clamp(f.dist, 0.8, MAX_LINE);
   if (f.dist >= MAX_LINE) { endFightBreak(); return; }
   if (f.dist <= 1.2) { endFightLanded(); return; }
@@ -2257,14 +2354,12 @@ function updateFight(dt) {
   G.lyaw = fish.yaw; G.lpitch = 0; G.lroll = Math.sin(G.time * 20) * 0.3;
   G.rodAng += (0.35 + f.tension * 0.002 - G.rodAng) * Math.min(1, dt * 4);
   G.shake = f.run ? 0.02 : 0.008;
-  const ti = Math.round(clamp(f.tension, 0, 100));
-  if (ti !== lastUI.ten) { lastUI.ten = ti; ui.tensionFill.style.width = PCT[ti]; }
+  const ti = Math.round(clamp(f.tension, 0, 100)), si = Math.round(f.stamina / f.staminaMax * 100);
+  if (ti !== lastUI.ten) { lastUI.ten = ti; setGauge(ti); }
+  if (si !== lastUI.sta) { lastUI.sta = si; ui.foeF.style.width = PCT[si]; }
   const cl = f.tension > 78 ? 2 : f.tension > 55 ? 1 : 0;
-  if (cl !== lastUI.tcls) {
-    lastUI.tcls = cl;
-    ui.tensionFill.classList.toggle('warn', cl === 1); ui.tensionFill.classList.toggle('danger', cl === 2); ui.tensionWrap.classList.toggle('danger', cl === 2);
-  }
-  hint(f.run ? H_RUN : H_REEL);
+  if (cl !== lastUI.tcls) { lastUI.tcls = cl; ui.gauge.setAttribute('class', cl === 2 ? 'danger' : cl ? 'warn' : ''); ui.alarm.classList.toggle('on', cl === 2); }
+  if (cl === 2) say('緩めろ', 'stop'); else if (f.run) say('耐えろ', 'no'); else say('巻け', 'go');
 }
 
 // ================================================================ カメラ操作
@@ -2296,7 +2391,8 @@ const ptrUp = (e) => { if (e.pointerId === ptr.id0) { ptr.id0 = ptr.id1; ptr.x0 
 addEventListener('pointerup', ptrUp); addEventListener('pointercancel', ptrUp);
 canvas.addEventListener('wheel', (e) => { e.preventDefault(); orbit.dist = clamp(orbit.dist * Math.exp(e.deltaY * 0.001), 0.6, 14); }, { passive: false });
 function setFree(on) {
-  free.on = on; document.body.classList.toggle('free', on); ui.cam.classList.toggle('on', on);
+  if (UI.title || UI.menu) return;
+  free.on = on; document.body.classList.toggle('free', on); document.body.classList.toggle('fly', on); ui.cam.classList.toggle('on', on);
   if (on) {
     free.x = cam.x; free.y = cam.y; free.z = cam.z;
     const dx = cam.tx - cam.x, dy = cam.ty - cam.y, dz = cam.tz - cam.z;
@@ -2307,17 +2403,17 @@ function setFree(on) {
 ui.cam.addEventListener('click', () => setFree(!free.on));
 addEventListener('keydown', (e) => {
   keys[e.code] = true;
-  if (e.repeat) return;
+  if (UI.key(e) || e.repeat) return;
   if (e.code === 'KeyF') setFree(!free.on);
-  if (e.code === 'Space') {
-    if (G.state === 'ready') startCharge(); else if (G.state === 'bite') hookAttempt(); else setReel(true);
+  if (e.code === 'Space' && !free.on) {
+    if (G.state === 'ready') startCharge(); else if (G.state === 'bite') hookAttempt(); else if (G.state === 'result') nextCast(); else setReel(true);
     e.preventDefault();
   }
   if (e.code === 'KeyX' && G.state === 'retrieve') G.twitch = 1;
 });
 addEventListener('keyup', (e) => {
   keys[e.code] = false;
-  if (e.code === 'Space') { if (G.state === 'charge') releaseCast(); else setReel(false); }
+  if (e.code === 'Space' && !UI.title && !UI.menu) { e.preventDefault(); if (G.state === 'charge') releaseCast(); else setReel(false); }
 });
 addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 
@@ -2348,7 +2444,8 @@ function updateCamera(dt) {
       const asp = W / Hh, k = Math.min(1, dt * 2.6), d = (1.0 + FT.fish.size * 1.15) * (asp < 1 ? 1.25 : 1), sh = asp < 1 ? 0 : 0.42 * d, a = 2.28 + Math.sin(G.time * 0.12) * 0.12;
       lerpCam(FT.fish.x + Math.cos(a) * d, FT.fish.y + 0.1, FT.fish.z + Math.sin(a) * d, FT.fish.x + Math.sin(a) * sh, FT.fish.y - (asp < 1 ? 0.3 * d : 0.02), FT.fish.z - Math.cos(a) * sh, k); return;
     }
-    const pt = W < Hh; lerpCam(pt ? -5.4 : -4.6, (pt ? 2.6 : 2.35) + Math.sin(G.time * 0.5) * 0.03, pt ? 2.3 : 3.9, pt ? 3 : 10, pt ? 1.25 : 1.15, pt ? -0.5 : -0.1, frameN < 3 ? 1 : Math.min(1, dt * 2)); if (cam.y > 0) cam.y = Math.max(cam.y, Hd(cam.x, cam.z) + 0.3); return;
+    const pt = W < Hh; if (UI.title) { const w = Math.sin(G.time * 0.09); lerpCam(-4.4, 2.5 + 0.12 * Math.sin(G.time * 0.31), -2.9 + w * 0.35, 10, 2.0, pt ? 1.2 : -0.6 + w * 0.5, frameN < 3 ? 1 : Math.min(1, dt)); if (cam.y > 0) cam.y = Math.max(cam.y, Hd(cam.x, cam.z) + 0.3); return; }
+    lerpCam(pt ? -5.4 : -4.6, (pt ? 2.6 : 2.35) + Math.sin(G.time * 0.5) * 0.03, pt ? 2.3 : 3.9, pt ? 3 : 10, pt ? 1.25 : 1.15, pt ? -0.5 : -0.1, frameN < 3 ? 1 : Math.min(1, dt * 2)); if (cam.y > 0) cam.y = Math.max(cam.y, Hd(cam.x, cam.z) + 0.3); return;
   }
   if (s === 'flying') { lerpCam(G.px - 5, G.py + 1.6, 3.2, G.px, G.py, G.pz, Math.min(1, dt * 3)); return; }
   const k = orbit.snap ? 1 : Math.min(1, dt * 4); orbit.snap = false;
@@ -2409,9 +2506,124 @@ function readGPU() {
   return i;
 }
 
-// ---- 画質切り替え(シェーダ定数を含むため再読み込みで反映)
-ui.quality.value = qSaved;
-ui.quality.addEventListener('change', () => { try { localStorage.setItem('fishing.quality', ui.quality.value); } catch (e) { /* 保存不可 */ } location.reload(); });
+// ================================================================ タイトル / メニュー / 図鑑 / 釣果
+const TIER = [
+  { n: 'セイゴ', from: 0, r: '〜39 cm', w: 0.56, d: 'スズキの若魚。群れで泳ぎ、ルアーへの反応も早い。' },
+  { n: 'フッコ', from: 40, r: '40〜59 cm', w: 0.72, d: '引きが一段と強くなる。関西ではハネと呼ばれる。' },
+  { n: 'スズキ', from: 60, r: '60〜79 cm', w: 0.87, d: '出世魚として呼び名が変わる、最後の姿。' },
+  { n: 'ランカーシーバス', from: 80, r: '80 cm〜', w: 1, d: '釣り人が追い求める大物。走り出すと止まらない。' },
+];
+function tierOf(cm) { return cm < 40 ? 0 : cm < 60 ? 1 : cm < 80 ? 2 : 3; }
+const LURES = [
+  ['floating', 'フローティング', '止めると浮く。浅場や障害物の上を通しやすい。', 'M8 24C22 9 62 7 94 21 72 37 26 38 8 24Z', 'M12 27 1 38M8 24l4 3M32 34v7a4 4 0 0 0 7-1M72 32v7a4 4 0 0 0 7-1M94 21l7-3'],
+  ['suspend', 'サスペンド', '止めた深さに留まる。巻きを止めて食わせる。', 'M10 22C20 6 58 5 92 21 70 39 22 40 10 22Z', 'M14 28 0 34M10 22l4 6M32 36v6a4 4 0 0 0 7-1M70 33v7a4 4 0 0 0 7-1M92 21l8-3M24 14c5 6 5 14 0 20'],
+  ['sinking', 'シンキング', '止めると沈む。深みの魚を狙うときに。', 'M10 28C14 10 44 2 62 8c14 4 24 10 30 14-14 14-62 24-82 6Z', 'M46 5V1M34 36v5a4 4 0 0 0 7-1M72 30v7a4 4 0 0 0 7-1M92 22l8-2M26 12c6 6 6 16 1 22'],
+];
+const log = { n: [0, 0, 0, 0], b: [0, 0, 0, 0] };
+try { const l = JSON.parse(localStorage.getItem('fishing.log') || 'null'); if (l && l.n && l.b) { for (let i = 0; i < 4; i++) { log.n[i] = +l.n[i] || 0; log.b[i] = +l.b[i] || 0; } } else if (G.best > 0) { const t = tierOf(G.best); log.n[t] = 1; log.b[t] = G.best; } } catch (e) { /* 空の図鑑 */ }
+const save = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 保存不可 */ } };
+const saveOpt = () => save('fishing.opt', JSON.stringify(opt));
+
+const UI = {
+  title: Q.has('title') || (!CAP && !BENCH && POSE < 0), menu: false, tab: 'tackle', from: null,
+  setTitle(on) { UI.title = on; document.body.classList.toggle('title', on); if (on) $('tStart').focus({ preventScroll: true }); else document.activeElement?.blur(); },
+  open(tab) {
+    if (UI.menu || free.on || !(UI.title || G.state === 'ready' || G.state === 'retrieve' || G.state === 'fight' || G.state === 'result')) return;
+    setReel(false); UI.from = document.activeElement; UI.menu = true; document.body.classList.add('menu'); UI.show(tab); snd.uiOk();
+  },
+  close() { if (!UI.menu) return; UI.menu = false; document.body.classList.remove('menu'); saveOpt(); if (UI.title && UI.from) UI.from.focus(); else document.activeElement?.blur(); snd.uiMove(); },
+  show(tab) {
+    UI.tab = tab; if (tab === 'log') drawLog();
+    for (const b of TABS) { const on = b.dataset.t === tab; b.setAttribute('aria-selected', on); $(b.dataset.t).classList.toggle('show', on); if (on) b.focus({ preventScroll: true }); }
+  },
+  // 戻り値 true = ゲーム側では処理しない
+  key(e) {
+    const c = e.code;
+    if (!UI.title && !UI.menu) {
+      if (free.on) return false;
+      if (c === 'Escape' || c === 'Tab') { UI.open('tackle'); e.preventDefault(); return true; }
+      if (c === 'KeyT' || c === 'KeyL') { UI.open(c === 'KeyT' ? 'tackle' : 'log'); return true; }
+      return false;
+    }
+    if (UI.menu && c === 'Escape') { UI.close(); e.preventDefault(); return true; }
+    if (UI.menu && (c === 'KeyQ' || c === 'KeyE')) { const i = TABS.findIndex((b) => b.dataset.t === UI.tab); UI.show(TABS[(i + (c === 'KeyE' ? 1 : 2)) % 3].dataset.t); snd.uiMove(); return true; }
+    const el = document.activeElement, slider = el && el.type === 'range', v = c === 'ArrowDown' ? 1 : c === 'ArrowUp' ? -1 : 0, h = slider ? 0 : c === 'ArrowRight' ? 1 : c === 'ArrowLeft' ? -1 : 0;
+    if (v || h) {
+      const list = [...$(UI.menu ? 'menu' : 'title').querySelectorAll('button, input')].filter((x) => x.offsetParent && !x.disabled), i = list.indexOf(el);
+      const n = list[(i + (v || h) + list.length) % list.length]; if (n) { n.focus(); snd.uiMove(); } e.preventDefault();
+    }
+    return true;
+  },
+};
+const TABS = [...document.querySelectorAll('#tabs [role="tab"]')];
+for (const b of TABS) b.addEventListener('click', () => { UI.show(b.dataset.t); snd.uiMove(); });
+$('btnGear').addEventListener('click', () => UI.open('tackle')); $('btnClose').addEventListener('click', UI.close);
+$('btnTackle').addEventListener('click', () => UI.open('tackle')); $('btnLog').addEventListener('click', () => UI.open('log')); $('btnLog2').addEventListener('click', () => UI.open('log'));
+$('tStart').addEventListener('click', () => { snd.uiOk(); UI.setTitle(false); lastUI.hint = null; toReady(); });
+$('tLog').addEventListener('click', () => UI.open('log')); $('tSet').addEventListener('click', () => UI.open('set'));
+
+// ---- 選択肢(ラジオ)
+function radios(el, items, get, set) {
+  const upd = () => { for (const b of el.children) b.setAttribute('aria-checked', b.dataset.v === String(get())); };
+  el.innerHTML = items.map(([v, html, cls]) => `<button role="radio" data-v="${v}" class="${cls || ''}">${html}</button>`).join('');
+  el.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) { set(b.dataset.v); upd(); snd.uiMove(); } }); upd();
+}
+radios($('lures'), LURES.map(([v, n, d, body, det]) => [v, `<svg viewBox="0 0 104 46"><path d="${body}"/><path d="${det}" stroke-width="1.2"/><circle cx="19" cy="21" r="2.2"/></svg><span><b>${n}</b>${d}</span>`, 'lure']),
+  () => opt.type, (v) => { opt.type = v; sv.type = BUOY[v]; drawSwim(); });
+let qPick = QNAME.includes(qSaved) ? qSaved : 'auto';
+radios($('quality'), [['auto', '自動'], ['low', '低'], ['mid', '中'], ['high', '高'], ['ultra', '最高']], () => qPick, (v) => { qPick = v; $('btnApply').hidden = v === qSaved; });
+$('btnApply').addEventListener('click', () => { save('fishing.quality', qPick); saveOpt(); const u = new URL(location.href); u.searchParams.delete('q'); if (u.href === location.href) location.reload(); else location.replace(u); });
+radios($('vibe'), [['1', '振動あり'], ['0', '振動なし']], () => opt.vibe, (v) => { opt.vibe = +v; vib(30); });
+
+// ---- スライダー
+function slider(el, out, val, fmt, apply) {
+  const upd = () => { const v = +el.value; el.style.setProperty('--f', (v - el.min) / (el.max - el.min) * 100 + '%'); out.textContent = fmt(v); apply(v); };
+  el.value = val; el.addEventListener('input', upd); el.addEventListener('change', saveOpt); upd();
+}
+slider(ui.speed, $('vSpeed'), opt.speed, (v) => v.toFixed(1) + ' m/s', (v) => { opt.speed = sv.speed = v; drawSwim(); });
+slider(ui.range, $('vRange'), opt.range, (v) => v.toFixed(1) + ' m', (v) => { opt.range = sv.range = v; ui.dAim.style.top = PCT[Math.round(v * 20)]; drawSwim(); });
+slider(ui.wobble, $('vWobble'), opt.wobble, (v) => v + '%', (v) => { opt.wobble = v; sv.wobble = v / 100; drawSwim(); });
+slider(ui.vol, $('vVol'), opt.vol, (v) => v + '%', (v) => { opt.vol = v; setVol(); });
+ui.vol.addEventListener('change', () => snd.uiOk());
+
+// ---- 泳ぎ方の図: 実際の計算式と同じ動きを、左から右へ 巻く → 止める → 巻く の順に描く
+function drawSwim() {
+  const X = (t) => 44 + t * 35, Y = (d) => 14 + d * 32; let y = 0.05, vy = 0, vx = 0, d = '';
+  for (let k = 0; k <= 432; k++) {
+    const t = k / 36, on = t < 5 || t > 7.6; vx += ((on ? sv.speed : 0) - vx) * 0.0833; const still = vx < 0.08;
+    vy += still ? (sv.type - vy) * 0.0555 : ((-sv.range * Math.min(1, vx / 1.5) + y) * 1.2 - vy) * 0.111; vy = clamp(vy, -0.8, 0.5); y = clamp(y - vy / 36, 0.02, 4.1);
+    d += (k ? 'L' : 'M') + X(t).toFixed(1) + ' ' + (Y(y) + Math.sin(t * (9 + sv.speed * 5)) * sv.wobble * Math.min(1, vx / 1.2) * 4.5).toFixed(1);
+  }
+  $('swP').setAttribute('d', d);
+}
+{ let g = ''; for (let m = 0; m <= 4; m++) { const y = 14 + m * 32; g += `<path d="M34 ${y}H480" stroke="rgba(245,239,226,${m ? 0.16 : 0.6})" stroke-width="1"/><text x="6" y="${y + 4}">${m} m</text>`; } g += `<path d="M${44 + 5 * 35} 14V142M${44 + 7.6 * 35} 14V142" stroke="rgba(245,239,226,0.3)" stroke-width="1" stroke-dasharray="2 4"/><text x="${44 + 6.3 * 35}" y="137" text-anchor="middle">止める</text><text x="${44 + 2.5 * 35}" y="137" text-anchor="middle">巻く</text><text x="${44 + 9.8 * 35}" y="137" text-anchor="middle">巻く</text>`; $('swG').innerHTML = g; }
+
+// ---- 図鑑
+function drawLog() {
+  $('log').innerHTML = TIER.map((t, i) => { const got = log.n[i] > 0;
+    return `<article class="fish${got ? '' : ' no'}"><div class="pic"><svg viewBox="0 0 300 104" style="width:${t.w * 100}%"><use href="#i-fish${got ? '' : '0'}"/></svg></div><h3>${got ? t.n : '未発見'}</h3><div class="r num">${t.r}</div><p>${got ? t.d : 'まだ釣り上げていません。'}</p><dl><dt>釣った数</dt><dt>最大</dt><dd>${log.n[i]}<small>匹</small></dd><dd>${got ? log.b[i] : '-'}<small>cm</small></dd></dl></article>`; }).join('');
+}
+// ---- 記録の表示
+function drawRecord() { ui.hCatch.textContent = G.catches; ui.hBest.textContent = G.best || '-'; $('tRec').textContent = G.best ? `自己記録 ${G.best} cm` : ''; }
+
+// ---- 釣果画面(20〜100 cm の物差しに載せる)
+const RX = (cm) => clamp((cm - 20) / 80 * 100, 0, 100);
+TIER.forEach((t, i) => { const s = document.createElement('div'); s.className = 's'; s.style.left = (i ? RX(t.from) : 0) + '%'; s.innerHTML = `${['セイゴ', 'フッコ', 'スズキ', 'ランカー'][i]}<br><span class="num">${i ? t.from : 20}</span>`; $('rule').appendChild(s); });
+const MARKS = [...$('rule').querySelectorAll('.s')];
+function showCatch(cm, kg) {
+  const t = tierOf(cm), prev = G.best, isBest = cm > prev, isNew = !log.n[t];
+  log.n[t]++; log.b[t] = Math.max(log.b[t], cm); save('fishing.log', JSON.stringify(log));
+  if (isBest) { G.best = cm; save('fishing.best', String(cm)); }
+  $('rMeta').textContent = `本日 ${G.catches} 匹目`; $('rSpecies').textContent = TIER[t].n; $('rSpecies').className = t === 3 ? 'long' : ''; $('rDesc').textContent = TIER[t].d;
+  $('rWeight').textContent = kg + ' kg'; $('rBest').textContent = G.best + ' cm'; $('rBadge').classList.toggle('show', isBest); $('rNew').classList.toggle('show', isNew);
+  MARKS.forEach((s, i) => s.classList.toggle('on', i === t)); $('rPrev').style.display = prev ? '' : 'none'; $('rPrev').style.left = RX(prev) + '%';
+  const bar = $('rFill'), len = $('rLen'), t0 = performance.now() + 350; bar.style.transition = 'none'; bar.style.width = '0'; void bar.offsetWidth; bar.style.transition = ''; bar.style.width = RX(cm) + '%';
+  const tick = (now) => { const k = clamp((now - t0) / 1100, 0, 1); len.textContent = Math.round(cm * (1 - Math.pow(1 - k, 3))); if (k < 1 && G.state === 'result') requestAnimationFrame(tick); else len.textContent = cm; }; requestAnimationFrame(tick);
+  drawRecord();
+}
+// ---- ダイヤルの目盛り
+{ let g = ''; for (let i = 0; i <= 40; i++) { const a = (i * 6 - 210) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), r0 = i % 10 ? 85 : 81; g += `<path d="M${(100 + c * r0).toFixed(1)} ${(100 + s * r0).toFixed(1)}L${(100 + c * 88).toFixed(1)} ${(100 + s * 88).toFixed(1)}" stroke-opacity="${i % 10 ? 0.4 : 0.9}"/>`; } $('gTicks').innerHTML = g; }
+drawRecord(); setGauge(0); UI.setTitle(UI.title);
 
 // ================================================================ メインループ
 let last = performance.now(), frameN = 0, slowT = 0, slowN = 0;
@@ -2490,15 +2702,15 @@ function render(enc) {
 function step(dt) {
   if (FIXT < 0) G.time += dt;
   G.splAge += dt; G.plunge = Math.max(0, G.plunge - dt * 1.3);
-  if (msgTimer > 0) { msgTimer -= dt; if (msgTimer <= 0) ui.msg.classList.remove('show'); }
-  switch (G.state) {
+  if (msgTimer > 0 && !UI.menu) { msgTimer -= dt; if (msgTimer <= 0) ui.msg.classList.remove('show'); }
+  if (!UI.menu) switch (G.state) {
     case 'charge': updateCharge(dt); break;
     case 'flying': updateFlying(dt); break;
     case 'retrieve': updateRetrieve(dt); break;
     case 'bite': updateBite(dt); break;
     case 'fight': updateFight(dt); break;
   }
-  if (G.state !== 'retrieve' && G.state !== 'fight') for (let i = 0; i < FISH_N; i++) { const f = fishes[i]; if (f.st !== 'hooked' && f.st !== 'biting') moveFish(f, dt); }
+  if (UI.menu || (G.state !== 'retrieve' && G.state !== 'fight')) for (let i = 0; i < FISH_N; i++) { const f = fishes[i]; if (f.st !== 'hooked' && f.st !== 'biting') moveFish(f, dt); }
   if (G.state === 'ready' || G.state === 'result') G.rodAng += (0.5 - G.rodAng) * Math.min(1, dt * 3);
   if (G.state === 'retrieve') G.rodAng += (0.7 - G.twitch * 0.4 - G.rodAng) * Math.min(1, dt * 6);
   writeDynamic(dt);
@@ -2517,8 +2729,9 @@ function step(dt) {
   // HUD
   if (G.state === 'retrieve' || G.state === 'fight') {
     const di = Math.round(clamp((G.state === 'fight' ? FT.dist : G.px) * 10, 0, 600)), de = Math.round(clamp(-G.py * 10, 0, 600));
-    if (di !== lastUI.dist) { lastUI.dist = di; ui.hDist.textContent = MTXT[di]; }
-    if (de !== lastUI.depth) { lastUI.depth = de; ui.hDepth.textContent = MTXT[de]; }
+    if (di !== lastUI.dist) { lastUI.dist = di; ui.hDist.textContent = MTXT[di]; ui.hDistM.style.left = PCT[Math.min(100, Math.round(di / 4))]; }
+    if (de !== lastUI.depth) { lastUI.depth = de; ui.hDepth.textContent = MTXT[de]; ui.dMk.style.top = PCT[Math.min(100, de * 2)]; }
+    const bed = clamp(Math.round(100 + H(G.px, G.pz) * 20), 0, 100); if (bed !== lastUI.bed) { lastUI.bed = bed; ui.dBed.style.height = PCT[bed]; }
   }
 }
 function frame(now) {
@@ -2568,7 +2781,7 @@ function frame(now) {
 toReady();
 if (BENCH || POSE >= 0) document.body.classList.add('free');
 window.__ready = true;
-if (CAP) { window.__game = G; window.__FT = FT; window.__fishes = fishes; window.__cam = cam; window.__orbit = orbit; window.__fn = { splash, toRetrieve, enterFight, endFightLanded, releaseCast, startCharge, enterBite }; window.__inst = IN; window.__look = LOOK; window.__sim = step; window.__view = (...v) => { POSES.push(v.slice(0, 6)); cam.fov = v[6] * Math.PI / 180; POSE = POSES.length - 1; POSES[POSE].push(20); document.body.classList.add('free'); }; window.__pose = (n) => { POSE = n; document.body.classList.toggle('free', n >= 0); }; $('load').style.display = 'none'; }
+if (CAP) { window.__game = G; window.__FT = FT; window.__fishes = fishes; window.__cam = cam; window.__orbit = orbit; window.__fn = { splash, toRetrieve, enterFight, endFightLanded, releaseCast, startCharge, enterBite }; window.__inst = IN; window.__look = LOOK; window.__sim = step; window.__ui = UI; window.__view = (...v) => { POSES.push(v.slice(0, 6)); cam.fov = v[6] * Math.PI / 180; POSE = POSES.length - 1; POSES[POSE].push(20); document.body.classList.add('free'); }; window.__pose = (n) => { POSE = n; document.body.classList.toggle('free', n >= 0); }; $('load').style.display = 'none'; }
 window.__grab = () => new Promise((r) => { capReq = r; });
 requestAnimationFrame(frame);
 </script>
