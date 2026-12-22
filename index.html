@@ -262,6 +262,8 @@
     #title nav button { min-height: 44px; padding-top: 4px; padding-bottom: 4px; } .act span { display: none; } #shB { height: 190px; }
   }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01s !important; transition-duration: 0.01s !important; } #strike .c { animation-duration: 0.85s !important; } }
+  /* 毎フレーム描き替わる 3D の上でのフィルタは合成が重いので、タッチ端末では使わない */
+  @media (pointer: coarse) { .ico svg, #gauge, #strike svg { filter: none; } #menu { -webkit-backdrop-filter: none; backdrop-filter: none; } }
 </style>
 </head>
 <body data-s="ready">
@@ -469,10 +471,13 @@ const qSaved = Q.get('q') || (() => { try { return localStorage.getItem('fishing
 const QL = QNAME.includes(qSaved) ? QNAME.indexOf(qSaved) : coarse ? 1 : 2;
 const pick = (...a) => a[QL];
 const QS = {
-  shadow: pick(1024, 1536, 2048, 3072), tex: pick(512, 512, 1024, 1024), caus: pick(384, 512, 768, 1024), causGrid: pick(112, 144, 192, 256),
-  sky: pick(1024, 1536, 2048, 3072), cloud: pick(28, 40, 56, 80), vol: pick(12, 18, 28, 40), ssr: pick(0, 16, 28, 40), ao: pick(0, 8, 12, 16),
-  geo: pick(0.45, 0.7, 1, 1.5), dpr: pick(1, 1.5, 2, 2), aniso: pick(2, 4, 8, 16), msaa: 4,
+  shadow: pick(768, 1024, 2048, 3072), tex: pick(512, 512, 1024, 1024), caus: pick(256, 384, 768, 1024), causGrid: pick(72, 100, 192, 256),
+  sky: pick(1024, 1536, 2048, 3072), cloud: pick(28, 40, 56, 80), vol: pick(8, 12, 28, 40), volDiv: pick(4, 3, 2, 2), ssr: pick(0, 10, 28, 40), ao: pick(0, 6, 12, 16),
+  geo: pick(0.45, 0.7, 1, 1.5), lod: pick(0.45, 0.6, 1, 1), far: pick(0.65, 0.8, 1, 1), ter: pick(1, 0.75, 0.5, 0.5), dpr: pick(1.25, 1.5, 2, 2), aniso: pick(1, 2, 8, 16),
+  fft: pick(128, 128, 256, 256), surfA: pick(128, 160, 320, 400), surfR: pick(84, 110, 210, 260), dof: pick(16, 20, 40, 40), bloom: pick(5, 5, 6, 6), msaa: pick(1, 1, 4, 4),
 };
+// 低・中はモバイル GPU 向けの描画経路: MSAA の代わりに FXAA、影は 1 フレームに 1 カスケードずつ更新、粗い LOD
+const LITE = QL < 2, MSAA = QS.msaa;
 
 // ================================================================ UI
 const ui = {
@@ -625,15 +630,25 @@ const ridge = (x, y, z, o) => { let s = 0, a = 0.5; for (let i = 0; i < o; i++) 
 // ---- 地形(可変間隔グリッド: 遊ぶ範囲は 0.5m、外側は粗く)
 function terrainMesh() {
   const axis = (a0, a, b, b1, s0, s1) => { const r = []; for (let v = a0; v < a; v += s1) r.push(v); for (let v = a; v < b; v += s0) r.push(v); for (let v = b; v <= b1; v += s1) r.push(v); return r; };
-  const xs = axis(-70, -14, 96, 250, 0.5, 1.75), zs = axis(-150, -27, 27, 150, 0.5, 1.75), nx = xs.length, nz = zs.length;
+  const xs = axis(-70, -14, 96, 250, QS.ter, QS.ter * 3.5), zs = axis(-150, -27, 27, 150, QS.ter, QS.ter * 3.5), nx = xs.length, nz = zs.length;
   const m = newMesh(), N = new Float32Array(nx * nz * 3), hs = new Float32Array(nx * nz);
   for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) { const h = hs[j * nx + i] = Hd(xs[i], zs[j]); m.p.push(xs[i], h, zs[j]); m.a.push(0, 0, 0, 0); }
   for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
     const i0 = Math.max(0, i - 1), i1 = Math.min(nx - 1, i + 1), j0 = Math.max(0, j - 1), j1 = Math.min(nz - 1, j + 1), k = (j * nx + i) * 3;
     N[k] = -(hs[j * nx + i1] - hs[j * nx + i0]) / (xs[i1] - xs[i0]); N[k + 1] = 1; N[k + 2] = -(hs[j1 * nx + i] - hs[j0 * nx + i]) / (zs[j1] - zs[j0]);
-    if (i < nx - 1 && j < nz - 1) { const a = j * nx + i; m.i.push(a, a + nx, a + 1, a + 1, a + nx, a + nx + 1); }
   }
-  return build(m, false, N);
+  // カリングできるよう区画に分割(境界の頂点は両側で共有する値なので継ぎ目は出ない)
+  const out = [], C = LITE ? 28 : 48;
+  for (let j0 = 0; j0 < nz - 1; j0 += C) for (let i0 = 0; i0 < nx - 1; i0 += C) {
+    const c = newMesh(), w = Math.min(C, nx - 1 - i0) + 1, h = Math.min(C, nz - 1 - j0) + 1, n = new Float32Array(w * h * 3); let lo = 1e9, hi = -1e9;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const k = ((j0 + j) * nx + i0 + i) * 3, o = j * w + i; c.p.push(m.p[k], m.p[k + 1], m.p[k + 2]); c.a.push(0, 0, 0, 0); n[o * 3] = N[k]; n[o * 3 + 1] = N[k + 1]; n[o * 3 + 2] = N[k + 2]; lo = Math.min(lo, m.p[k + 1]); hi = Math.max(hi, m.p[k + 1]);
+      if (i < w - 1 && j < h - 1) c.i.push(o, o + w, o + 1, o + 1, o + w, o + w + 1);
+    }
+    const x0 = xs[i0], x1 = xs[i0 + w - 1], z0 = zs[j0], z1 = zs[j0 + h - 1];
+    out.push([build(c, false, n), (x0 + x1) / 2, (lo + hi) / 2, (z0 + z1) / 2, Math.hypot(x1 - x0, hi - lo, z1 - z0) / 2 + 0.1]);
+  }
+  return out;
 }
 
 // ---- 魚(ノーズ +X, 全長 1)。胴・ヒレ・眼を別パーツで作る  部位: 0 胴 / 1 ヒレ / 2 眼
@@ -1042,8 +1057,7 @@ const bound = (g, x, y, z, r) => { const i = g.ids.length - 1; g.bx[i] = x; g.by
 const PART = [];
 const M_TER = 0, M_ROCK = 1, M_KELP = 2, M_FAN = 3, M_SPONGE = 4, M_CORAL = 5, M_GRASS = 6, M_FISH = 7, M_SCHOOL = 8, M_MANTA = 9, M_STATUE = 10, M_SHIP = 11, M_LURE = 12, M_DOCK = 13, M_ROD = 14, M_PINE = 15, M_JELLY = 16, M_ANEM = 17, M_TURTLE = 18;
 
-const g_ter = group('terrain', [terrainMesh()]);
-addRaw(g_ter, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5, 0.5, 0.5, M_TER], 80, 0, 0, 1e4);
+const TERR = terrainMesh().map(([m, x, y, z, r]) => { const g = group('terrain', [m]); addRaw(g, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5, 0.5, 0.5, M_TER], x, y, z, r); return g; });
 
 // ---- 昆布の森
 const g_kelp = group('kelp', [kelpMesh(40, 2, 9, 5, 7), kelpMesh(40, 1, 4, 0, 4), kelpMesh(18, 1, 3, 0, 3)], { dist: [11, 30], max: 75 });
@@ -1141,8 +1155,8 @@ for (let k = 0, tries = 0; k < CN && tries < 30000; tries++) {
   k++;
 }
 // ---- 松林(岸の緩斜面)
-const PM = [0, 1, 2].map((s) => [pineMesh(11, 120, 9, 12, s), pineMesh(10, 44, 5, 5, s), pineMesh(8, 18, 3, 3, s)]);
-const g_pine = PM.map((l, i) => group('pine' + i, l, { dist: [24 * (0.7 + QS.geo * 0.3), 60], pipe: 1 }));
+const PM = [0, 1, 2].map((s) => [pineMesh(11, 120, 9, 12, s), pineMesh(10, 44, 5, 5, s), pineMesh(8, 18, 3, 3, s), ...(LITE ? [pineMesh(6, 7, 3, 1, s)] : [])]);
+const g_pine = PM.map((l, i) => group('pine' + i, l, { dist: [24 * (0.7 + QS.geo * 0.3), 60, 110], pipe: 1 }));
 for (let k = 0, tries = 0; k < Math.round(1500 * Math.min(1.2, 0.5 + QS.geo * 0.5)) && tries < 60000; tries++) {
   const x = -45 + rnd() * 215, z = (rnd() * 2 - 1) * 95, h = Hd(x, z);
   if (h < 1.3 || (x < 2 && x > -14 && Math.abs(z) < 9) || steep(x, z, 1.05) || vfbm(x * 0.05 + 8, 0, z * 0.05, 3) < 0.38 + rnd() * 0.16) continue;
@@ -1151,7 +1165,7 @@ for (let k = 0, tries = 0; k < Math.round(1500 * Math.min(1.2, 0.5 + QS.geo * 0.
 }
 // ---- 桟橋・竿・生き物
 const DOCK = dockMesh(), g_dock = group('dock', [DOCK]); add(g_dock, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0.5, 0.5, 0.5, M_DOCK, 0, 0, 0, 0);
-const BASSM = [fishMesh(BASS, 72, 40, 3), fishMesh(BASS, 30, 16, 1)], REEFM = [fishMesh(REEF, 34, 18, 1), fishMesh(REEF, 12, 8, 1)], SCHM = [fishMesh(BASS, 24, 12, 1), fishMesh(BASS, 10, 7, 1)];
+const BASSM = [fishMesh(BASS, 72, 40, 3), fishMesh(BASS, 30, 16, 1)], REEFM = LITE ? [fishMesh(REEF, 18, 10, 1), fishMesh(REEF, 8, 6, 1)] : [fishMesh(REEF, 34, 18, 1), fishMesh(REEF, 12, 8, 1)], SCHM = LITE ? [fishMesh(BASS, 16, 8, 1), fishMesh(BASS, 7, 6, 1)] : [fishMesh(BASS, 24, 12, 1), fishMesh(BASS, 10, 7, 1)];
 // 動的インスタンス: 0-4 魚, 5 ルアー, 6 竿
 const g_fishD = group('fishes', BASSM, { dyn: true, dist: [14] }), g_lure = group('lure', [lureMesh()], { dyn: true }), g_rod = group('rod', [rodMesh()], { dyn: true });
 for (let i = 0; i < 5; i++) { g_fishD.ids.push(i); g_fishD.bx.push(0); g_fishD.by.push(0); g_fishD.bz.push(0); g_fishD.br.push(1); }
@@ -1168,13 +1182,15 @@ for (const [cx, cy, cz, R, sz, col, kind] of SCH) {
       col[0] * v, col[1] * v, col[2] * v, M_SCHOOL, rnd() * PI2, 0.1, 9 + rnd() * 4, kind], cx, cy, cz, R + 4);
   }
 }
-const g_manta = group('manta', [mantaMesh(40, 88)]);
+const g_manta = group('manta', LITE ? [mantaMesh(28, 60), mantaMesh(16, 36)] : [mantaMesh(40, 88)], { dist: [30] });
 const MANTA = [[32, -3.0, 4, 14, 0.07, rnd() * PI2, 1.0, 0, 2.6], [46, -4.5, -4, 18, -0.05, rnd() * PI2, 1.2, 0, 3.2], [22, -4.6, -9, 9, 0.09, rnd() * PI2, 1.0, 0, 2.0]];
 for (const a of MANTA) addRaw(g_manta, [...a, 0, 0, 0, 0.1, 0.1, 0.15, M_MANTA, 0, 0, 0, 0], a[0], a[1], a[2], a[3] + 4);
 const g_turtle = group('turtle', [turtleMesh()]);
 for (const a of [[14, -2.6, 2, 8, 0.06, 1.0, 0.8, 0, 1.15], [36, -3.8, 5, 10, -0.05, 2.0, 1.0, 0, 1.0]]) addRaw(g_turtle, [...a, 0, 0, 0, 0.1, 0.1, 0.15, M_TURTLE, 0, 0, 0, 0], a[0], a[1], a[2], a[3] + 3);
 const g_jelly = group('jelly', [jellyMesh()], { pipe: 2, sh: 0, max: 45 });
 for (let k = 0; k < 26; k++) { const x = 6 + rnd() * 62, z = (rnd() * 2 - 1) * 13, s = 0.12 + rnd() * 0.2; addRaw(g_jelly, [s, 0, 0, x, 0, s, 0, -1.6 - rnd() * 3.2, 0, 0, s, z, 0.65 + rnd() * 0.3, 0.6, 0.95, M_JELLY, rnd() * PI2, 0.8 + rnd() * 0.5, 0, 0], x, -3, z, 3); }
+
+groups.splice(0, TERR.length); groups.push(...TERR); // 地形は手前の物体に隠れやすいので最後に描く
 
 // ---- パーティクル: 浮遊物・泡・しぶき
 for (let k = 0; k < Math.round(2600 * Math.min(1, QS.geo)); k++) PART.push(rnd() * 26, rnd() * 26, rnd() * 26, 0.004 + rnd() * rnd() * 0.016, rnd(), 0, 0, 0);
@@ -1315,8 +1331,8 @@ fn cden(p: vec3f, o: i32) -> f32 { let h = (p.y - 1100.0) / 1700.0; if (h < 0.0 
   return vec4f(c, 1.0);
 }
 `;
-// ---- 波: 2 カスケードの逆 FFT(256²)。C1=(h+iDx) C2=(Dz+iDxz) C3=(sx+isz) C4=(Dxx+iDzz)
-const FN = 256, WL = [41, 7.7];
+// ---- 波: 2 カスケードの逆 FFT(256² / 軽量経路 128²)。C1=(h+iDx) C2=(Dz+iDxz) C3=(sx+isz) C4=(Dxx+iDzz)
+const FN = QS.fft, FL = Math.log2(FN), WL = [41, 7.7];
 const fftSrc = `
 struct P { t: f32, step: f32, L0: f32, L1: f32, }
 @group(0) @binding(0) var<uniform> pr: P;
@@ -1325,31 +1341,31 @@ struct P { t: f32, step: f32, L0: f32, L1: f32, }
 @group(0) @binding(3) var<storage, read_write> C: array<vec4f>;
 @group(0) @binding(4) var oD: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(5) var oS: texture_storage_2d_array<rgba16float, write>;
-const N = 256u;
+const N = ${FN}u;
 fn cm(a: vec2f, b: vec2f) -> vec2f { return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 @compute @workgroup_size(8, 8) fn cs_spec(@builtin(global_invocation_id) id: vec3u) {
   let ix = id.z * N * N + id.y * N + id.x; let Lk = 6.2831853 / select(pr.L0, pr.L1, id.z == 1u);
-  let k = vec2f(f32(id.x) - select(0.0, 256.0, id.x >= 128u), f32(id.y) - select(0.0, 256.0, id.y >= 128u)) * Lk; let kl = max(length(k), 1e-4);
+  let k = vec2f(f32(id.x) - select(0.0, ${FN}.0, id.x >= ${FN / 2}u), f32(id.y) - select(0.0, ${FN}.0, id.y >= ${FN / 2}u)) * Lk; let kl = max(length(k), 1e-4);
   let w = sqrt(9.81 * kl + 7.4e-5 * kl * kl * kl) * pr.t; let e = vec2f(cos(w), sin(w)); let q = h0[ix]; let h = cm(q.xy, e) + cm(q.zw, vec2f(e.x, -e.y)); let ih = vec2f(-h.y, h.x); let u = k / kl;
   let Dx = -ih * u.x; let Dz = -ih * u.y; let sx = ih * k.x; let sz = ih * k.y; let xx = h * k.x * u.x; let zz = h * k.y * u.y; let xz = h * k.x * u.y;
   A[ix] = vec4f(h + vec2f(-Dx.y, Dx.x), Dz + vec2f(-xz.y, xz.x)); C[ix] = vec4f(sx + vec2f(-sz.y, sz.x), xx + vec2f(-zz.y, zz.x));
 }
-var<workgroup> wa: array<vec4f, 256>; var<workgroup> wc: array<vec4f, 256>;
+var<workgroup> wa: array<vec4f, ${FN}>; var<workgroup> wc: array<vec4f, ${FN}>;
 fn cm2(a: vec4f, w: vec2f) -> vec4f { return vec4f(a.x * w.x - a.y * w.y, a.x * w.y + a.y * w.x, a.z * w.x - a.w * w.y, a.z * w.y + a.w * w.x); }
 fn line(row: bool, l: u32, z: u32, i: u32) -> u32 { return z * N * N + select(i * N + l, l * N + i, row); }
 @compute @workgroup_size(64) fn cs_fft(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) li: u32) {
   let row = pr.step < 0.5;
-  for (var j = 0u; j < 4u; j++) { let i = li * 4u + j; let r = reverseBits(i) >> 24u; let s = line(row, g.x, g.y, i); wa[r] = A[s]; wc[r] = C[s]; }
+  for (var j = 0u; j < ${FN / 64}u; j++) { let i = li * ${FN / 64}u + j; let r = reverseBits(i) >> ${32 - FL}u; let s = line(row, g.x, g.y, i); wa[r] = A[s]; wc[r] = C[s]; }
   workgroupBarrier();
-  for (var s = 0u; s < 8u; s++) {
+  for (var s = 0u; s < ${FL}u; s++) {
     let hs = 1u << s;
-    for (var j = 0u; j < 2u; j++) {
-      let b = li * 2u + j; let t = b & (hs - 1u); let a = ((b >> s) << (s + 1u)) + t; let c = a + hs; let an = 3.14159265 * f32(t) / f32(hs); let w = vec2f(cos(an), sin(an));
+    for (var j = 0u; j < ${FN / 128}u; j++) {
+      let b = li * ${FN / 128}u + j; let t = b & (hs - 1u); let a = ((b >> s) << (s + 1u)) + t; let c = a + hs; let an = 3.14159265 * f32(t) / f32(hs); let w = vec2f(cos(an), sin(an));
       let x = wa[a]; let y = cm2(wa[c], w); wa[a] = x + y; wa[c] = x - y; let p = wc[a]; let q = cm2(wc[c], w); wc[a] = p + q; wc[c] = p - q;
     }
     workgroupBarrier();
   }
-  for (var j = 0u; j < 4u; j++) { let i = li * 4u + j; let s = line(row, g.x, g.y, i); A[s] = wa[i]; C[s] = wc[i]; }
+  for (var j = 0u; j < ${FN / 64}u; j++) { let i = li * ${FN / 64}u + j; let s = line(row, g.x, g.y, i); A[s] = wa[i]; C[s] = wc[i]; }
 }
 @compute @workgroup_size(8, 8) fn cs_out(@builtin(global_invocation_id) id: vec3u) {
   let ix = id.z * N * N + id.y * N + id.x; let a = A[ix]; let c = C[ix]; let J = (1.0 - c.z) * (1.0 - c.w) - a.w * a.w;
@@ -1433,10 +1449,10 @@ fn shadow(p: vec3f, n: vec3f, soft: bool) -> f32 {
     let r = u.csm[i]; let tx = 2.0 * r / u.csm.w; let q = u.svp[i] * vec4f(p + n * tx * 1.6, 1.0);
     if (max(abs(q.x), abs(q.y)) < 0.97 && q.z < 1.0) {
       let uv = q.xy * vec2f(0.5, -0.5) + 0.5; let z = q.z - 0.0006; if (!soft) { return shTap(uv, i, z); }
-      let e = 1.0 / u.csm.w; let st = uv * u.csm.w - 0.5; let f = fract(st); let b = (floor(st) + 0.5) * e;
+      ${LITE ? `let h = 0.75 / u.csm.w; return 0.25 * (shTap(uv + vec2f(-h, -h * 0.4), i, z) + shTap(uv + vec2f(h * 0.4, -h), i, z) + shTap(uv + vec2f(h, h * 0.4), i, z) + shTap(uv + vec2f(-h * 0.4, h), i, z));` : `let e = 1.0 / u.csm.w; let st = uv * u.csm.w - 0.5; let f = fract(st); let b = (floor(st) + 0.5) * e;
       var ux = vec3f(4.0 - 3.0 * f.x, 7.0, 1.0 + 3.0 * f.x); var vx = vec3f(4.0 - 3.0 * f.y, 7.0, 1.0 + 3.0 * f.y);
       var uo = vec3f((3.0 - 2.0 * f.x) / ux.x - 2.0, (3.0 + f.x) / 7.0, f.x / ux.z + 2.0) * e; var vo = vec3f((3.0 - 2.0 * f.y) / vx.x - 2.0, (3.0 + f.y) / 7.0, f.y / vx.z + 2.0) * e;
-      var s = 0.0; for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) { s += ux[x] * vx[y] * shTap(b + vec2f(uo[x], vo[y]), i, z); } } return s / 144.0;
+      var s = 0.0; for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) { s += ux[x] * vx[y] * shTap(b + vec2f(uo[x], vo[y]), i, z); } } return s / 144.0;`}
     }
   }
   return 1.0;
@@ -1527,7 +1543,7 @@ fn deform(v: VI, id: u32, sc: f32) -> VO {
 struct Mt { a: vec3f, r: f32, g: vec3f, ao: f32, h: f32, }
 // 3 面投影。勾配はワールド軸の摂動ベクトルとして返す
 fn tri(l: i32, p: vec3f, n: vec3f, s: f32, dx: vec3f, dy: vec3f) -> Mt {
-  var w = pow(abs(n), vec3f(5.0)); w = max(w / (w.x + w.y + w.z) - 0.06, vec3f(0.0)); w /= w.x + w.y + w.z; let q = p * s; let a = dx * s; let b = dy * s; var A = vec4f(0.0); var N = vec4f(0.0); var g = vec3f(0.0);
+  var w = pow(abs(n), vec3f(5.0)); w = max(w / (w.x + w.y + w.z) - ${LITE ? 0.2 : 0.06}, vec3f(0.0)); w /= w.x + w.y + w.z; let q = p * s; let a = dx * s; let b = dy * s; var A = vec4f(0.0); var N = vec4f(0.0); var g = vec3f(0.0);
   if (w.y > 0.0) { A += w.y * textureSampleGrad(tA, sR, q.xz, l, a.xz, b.xz); let m = textureSampleGrad(tN, sR, q.xz, l, a.xz, b.xz); N += w.y * m; g += w.y * vec3f(m.x * 2.0 - 1.0, 0.0, m.y * 2.0 - 1.0); }
   if (w.x > 0.0) { A += w.x * textureSampleGrad(tA, sR, q.zy, l, a.zy, b.zy); let m = textureSampleGrad(tN, sR, q.zy, l, a.zy, b.zy); N += w.x * m; g += w.x * vec3f(0.0, m.y * 2.0 - 1.0, m.x * 2.0 - 1.0); }
   if (w.z > 0.0) { A += w.z * textureSampleGrad(tA, sR, q.xy, l, a.xy, b.xy); let m = textureSampleGrad(tN, sR, q.xy, l, a.xy, b.xy); N += w.z * m; g += w.z * vec3f(m.x * 2.0 - 1.0, m.y * 2.0 - 1.0, 0.0); }
@@ -1539,7 +1555,7 @@ fn bump(n: vec3f, g: vec3f, k: f32) -> vec3f { return normalize(n + (g - n * dot
 fn macroN(p: vec2f) -> f32 { return textureSampleLevel(tN, sR, p, 0, 3.0).a; }
 // 岩肌の共通処理: 2 スケールの岩 + 石灰藻 + 光の当たる面の藻
 fn rockSurf(p: vec3f, n0: vec3f, tint: vec3f, dx: vec3f, dy: vec3f, dc: f32, sf: ptr<function, Sf>) {
-  var m = tri(0, p, n0, 0.16, dx, dy); var gg = m.g; if (dc < 34.0) { let d = tri(0, p + 3.3, n0, 0.71, dx, dy); let f = 1.0 - smoothstep(16.0, 34.0, dc); m.a *= mix(1.0, 0.45 + d.h * 1.15, f); gg += d.g * 0.75 * f; m.ao *= mix(1.0, d.ao, f); m.h = mix(m.h, m.h * 0.6 + d.h * 0.4, f); }
+  var m = tri(0, p, n0, 0.16, dx, dy); var gg = m.g; if (dc < ${LITE ? '16.0' : '34.0'}) { let d = tri(0, p + 3.3, n0, 0.71, dx, dy); let f = 1.0 - smoothstep(${LITE ? '8.0, 16.0' : '16.0, 34.0'}, dc); m.a *= mix(1.0, 0.45 + d.h * 1.15, f); gg += d.g * 0.75 * f; m.ao *= mix(1.0, d.ao, f); m.h = mix(m.h, m.h * 0.6 + d.h * 0.4, f); }
   var n = bump(n0, gg, 0.95); var alb = m.a * tint * 1.75; var r = m.r; let mac = macroN(p.xz * 0.037 + p.y * 0.021);
   if (p.y < 0.35) { // 水中: 被覆生物
     let e = tri(2, p, n0, 0.42, dx, dy); let k = smoothstep(0.46, 0.60, mac * 0.55 + m.h * 0.42 + n0.y * 0.14 + (e.h - 0.5) * 0.22) * smoothstep(0.35, -0.5, p.y); alb *= mix(1.0, 0.72, smoothstep(0.0, -1.0, p.y)); alb = mix(alb, e.a * (0.35 + 1.0 * e.h) * (0.6 + 0.7 * m.h), k * 0.9); n = normalize(mix(n, bump(n0, e.g, 0.9), k * 0.6)); r = mix(r, e.r, k);
@@ -1668,7 +1684,7 @@ fn fishSurf(i: VO, I: Inst, mat: i32, part: i32, n: vec3f, V: vec3f, dc: f32, ax
 // 針葉カード: アルファ → MSAA カバレッジ
 @fragment fn fs_leaf(i: VO, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
   let dx = dpdx(i.w); let dy = dpdy(i.w); let ax = dpdx(i.a); let ay = dpdy(i.a); var al = 1.0;
-  if (i.a.z > 0.5) { let a = textureSampleGrad(tN, sR, i.a.xy, 7, ax.xy, ay.xy).a; let lod = 0.5 * log2(max(dot(ax.xy, ax.xy), dot(ay.xy, ay.xy)) * ${(QS.tex * QS.tex).toFixed(1)}); al = sat(a * (1.0 + max(lod, 0.0) * 0.22)); if (al < 0.12) { discard; } }
+  if (i.a.z > 0.5) { let a = textureSampleGrad(tN, sR, i.a.xy, 7, ax.xy, ay.xy).a; let lod = 0.5 * log2(max(dot(ax.xy, ax.xy), dot(ay.xy, ay.xy)) * ${(QS.tex * QS.tex).toFixed(1)}); al = sat(a * (1.0 + max(lod, 0.0) * 0.22)); if (al < ${MSAA > 1 ? 0.12 : 0.45}) { discard; } }
   let s = matSurf(i, ff, dx, dy, ax, ay); return vec4f(fogW(lightIt(i.w, s, normalize(u.cam.xyz - i.w)), i.w), al);
 }
 @fragment fn fs_jelly(i: VO, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
@@ -1678,11 +1694,11 @@ fn fishSurf(i: VO, I: Inst, mat: i32, part: i32, n: vec3f, V: vec3f, dc: f32, ax
 }
 // ---------------------------------------------------------------- 水面
 struct SO { @builtin(position) pos: vec4f, @location(0) w: vec3f, @location(1) uv: vec2f, }
-const SA = ${pick(160, 224, 320, 400)}u; const SRd = ${pick(110, 150, 210, 260)}u;
+const SA = ${QS.surfA}u; const SRd = ${QS.surfR}u;
 @vertex fn vs_surf(@builtin(vertex_index) vi: u32) -> SO {
   let cell = vi / 6u; let k = vi % 6u; var ox = array<u32, 6>(0u, 1u, 0u, 0u, 1u, 1u); var oy = array<u32, 6>(0u, 0u, 1u, 1u, 0u, 1u);
   let ia = (cell % SA + ox[k]) % SA; let ir = cell / SA + oy[k]; let a = f32(ia) / f32(SA) * 6.2831853; let r = select(0.12 * pow(26000.0, (f32(ir) - 1.0) / f32(SRd - 1u)), 0.0, ir == 0u); let xz = u.cam.xz + vec2f(cos(a), sin(a)) * r;
-  let cs = r * 6.28 / f32(SA); let l0 = log2(max(cs * 256.0 / WL0, 1.0)); let l1 = log2(max(cs * 256.0 / WL1, 1.0)); let d = textureSampleLevel(tD, sR, xz / WL0, 0, l0) + textureSampleLevel(tD, sR, xz / WL1, 1, l1); let f = 1.0 - smoothstep(120.0, 400.0, r);
+  let cs = r * 6.28 / f32(SA); let l0 = log2(max(cs * ${FN}.0 / WL0, 1.0)); let l1 = log2(max(cs * ${FN}.0 / WL1, 1.0)); let d = textureSampleLevel(tD, sR, xz / WL0, 0, l0) + textureSampleLevel(tD, sR, xz / WL1, 1, l1); let f = 1.0 - smoothstep(120.0, 400.0, r);
   let p = vec3f(xz.x + d.y * f, d.x * f, xz.y + d.z * f); var o: SO; o.pos = pv.vp * vec4f(p, 1.0); o.w = p; o.uv = xz; return o;
 }
 fn linZ(p: vec2i) -> f32 { return textureLoad(sZ, clamp(p, vec2i(0), vec2i(textureDimensions(sZ)) - 1), 0).r; }
@@ -1774,8 +1790,8 @@ fn transm(p: vec3f) -> vec3f { let ro = u.cam.xyz; let d = length(p - ro); if (r
   return vec4f(i.col * exp(-r2 * 3.5) * i.al, 0.0);
 }
 // ---------------------------------------------------------------- 画面空間パス
-@group(3) @binding(0) var msZ: texture_depth_multisampled_2d;
-@fragment fn fs_linz(i: FO) -> @location(0) vec4f { let p = vec2i(i.pos.xy); var z = 0.0; for (var k = 0; k < 4; k++) { z = max(z, textureLoad(msZ, p, k)); } return vec4f(select(1e5, u.cF.w / z, z > 0.0), 0.0, 0.0, 1.0); }
+@group(3) @binding(0) var msZ: ${MSAA > 1 ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'};
+@fragment fn fs_linz(i: FO) -> @location(0) vec4f { let p = vec2i(i.pos.xy); var z = 0.0; for (var k = 0; k < ${MSAA}; k++) { z = max(z, textureLoad(msZ, p, k)); } return vec4f(select(1e5, u.cF.w / z, z > 0.0), 0.0, 0.0, 1.0); }
 fn posAt(uv: vec2f, z: f32) -> vec3f { return u.cam.xyz + ray(uv) * z; }
 @fragment fn fs_ao(i: FO) -> @location(0) vec4f {
   let sz = vec2f(textureDimensions(sZ)); let ip = vec2i(i.uv * sz); let z = linZ(ip); if (z > 150.0) { return vec4f(1.0); } let P = posAt(i.uv, z); let e = 1.0 / sz;
@@ -1792,7 +1808,7 @@ fn upD(t: texture_2d<f32>, uv: vec2f, z: f32) -> vec4f { // 深度考慮アッ�
   let sz = vec2f(textureDimensions(t)); let zs = vec2f(textureDimensions(sZ)); let q = uv * sz - 0.5; let b = floor(q); let f = q - b; var s = vec4f(0.0); var w = 0.0;
   for (var y = 0; y < 2; y++) { for (var x = 0; x < 2; x++) { let c = b + vec2f(f32(x), f32(y)); let zq = linZ(vec2i((c + 0.5) / sz * zs)); let g = mix(1.0 - f.x, f.x, f32(x)) * mix(1.0 - f.y, f.y, f32(y)) * (1.0 / (0.02 + abs(zq - z) / z)) + 1e-5; s += textureLoad(t, clamp(vec2i(c), vec2i(0), vec2i(sz) - 1), 0) * g; w += g; } } return s / w;
 }
-@fragment fn fs_aoApply(i: FO) -> @location(0) vec4f { let z = linZ(vec2i(i.pos.xy)); let a = upD(sD, i.uv, z).r; let r = ray(i.uv); let T = select(exp(-z * 0.05 * length(r)), exp(-z * 0.004), u.cam.y >= 0.0); return vec4f(vec3f(mix(1.0, mix(a, 1.0, 0.12), T)), 1.0); }
+fn aoAt(i: FO) -> vec4f { let z = linZ(vec2i(i.pos.xy)); let a = upD(sD, i.uv, z).r; let r = ray(i.uv); let T = select(exp(-z * 0.05 * length(r)), exp(-z * 0.004), u.cam.y >= 0.0); return vec4f(vec3f(mix(1.0, mix(a, 1.0, 0.12), T)), 1.0); }
 // ---- ボリューム光: 影 × コースティクスを視線に沿って積分
 @fragment fn fs_vol(i: FO) -> @location(0) vec4f {
   let r = ray(i.uv); let rl = length(r); let d = r / rl; let ro = u.cam.xyz; var dist = linZ(vec2i(i.uv * vec2f(textureDimensions(sZ)))) * rl; let jt = ign(i.pos.xy); let N = ${QS.vol}; var acc = vec3f(0.0);
@@ -1805,6 +1821,9 @@ fn upD(t: texture_2d<f32>, uv: vec2f, z: f32) -> vec4f { // 深度考慮アッ�
   for (var k = 0; k < N; k++) { let e = pow((f32(k) + 1.0) / f32(N), 1.6) * dist; let ds = e - pt; let p = ro + d * (pt + ds * jt); pt = e; let dn = exp(-max(p.y, 0.0) * 0.28) * (0.4 + 1.2 * textureSampleLevel(tN, sR, p.xz * 0.011 + u.cam.w * 0.003, 0, 4.0).a); acc += shadow(p, vec3f(0.0), false) * dn * ds; }
   return vec4f(acc * SUNA * ph * 0.0042 * u.misc.w, 1.0);
 }
+@fragment fn fs_aoApply(i: FO) -> @location(0) vec4f { return aoAt(i); }
+// 軽量経路: 不透明の色を遮蔽と合わせて半透明パスの先頭へ写す
+@fragment fn fs_comp(i: FO) -> @location(0) vec4f { let c = textureLoad(sA, vec2i(i.pos.xy), 0).rgb; ${QS.ao ? 'return vec4f(c * aoAt(i).rgb, 1.0);' : 'return vec4f(c, 1.0);'} }
 @fragment fn fs_volApply(i: FO) -> @location(0) vec4f { return vec4f(upD(sB, i.uv, linZ(vec2i(i.pos.xy))).rgb, 0.0); }
 // ---- ブルーム
 @fragment fn fs_bdown(i: FO) -> @location(0) vec4f {
@@ -1815,8 +1834,8 @@ fn upD(t: texture_2d<f32>, uv: vec2f, z: f32) -> vec4f { // 深度考慮アッ�
 struct CO { @builtin(position) pos: vec4f, @location(0) old: vec2f, @location(1) @interpolate(flat) ch: vec3f, }
 @vertex fn vs_caus(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> CO {
   let G = ${QS.causGrid}u; let cell = vi / 6u; let k = vi % 6u; var ox = array<u32, 6>(0u, 1u, 0u, 0u, 1u, 1u); var oy = array<u32, 6>(0u, 0u, 1u, 1u, 0u, 1u); let uv = vec2f(f32(cell % G + ox[k]), f32(cell / G + oy[k])) / f32(G) * 1.36 - 0.18;
-  let a = textureSampleLevel(tW, sR, uv, 1, 1.5).xy; let sl = a * 0.95; let n = normalize(vec3f(-sl.x, 1.0, -sl.y)); let L = -normalize(vec3f(0.28, 0.92, -0.10)); let ior = 1.0 / (1.331 + f32(ii) * 0.004); let r = refract(L, n, ior); let r0 = refract(L, vec3f(0.0, 1.0, 0.0), 1.0 / 1.335); let np = uv * CTILE + (r.xz / -r.y - r0.xz / -r0.y) * 3.1;
-  var o: CO; o.pos = vec4f(np / CTILE * 2.0 - 1.0, 0.0, 1.0); o.pos.y = -o.pos.y; o.old = uv * CTILE; var c = vec3f(0.0); c[ii] = 1.0; o.ch = c; return o;
+  let a = textureSampleLevel(tW, sR, uv, 1, ${FN > 128 ? 1.5 : 0.5}).xy; let sl = a * 0.95; let n = normalize(vec3f(-sl.x, 1.0, -sl.y)); let L = -normalize(vec3f(0.28, 0.92, -0.10)); let ior = 1.0 / (1.331 + f32(ii${LITE ? ' + 1u' : ''}) * 0.004); let r = refract(L, n, ior); let r0 = refract(L, vec3f(0.0, 1.0, 0.0), 1.0 / 1.335); let np = uv * CTILE + (r.xz / -r.y - r0.xz / -r0.y) * 3.1;
+  var o: CO; o.pos = vec4f(np / CTILE * 2.0 - 1.0, 0.0, 1.0); o.pos.y = -o.pos.y; o.old = uv * CTILE; ${LITE ? 'o.ch = vec3f(1.0);' : 'var c = vec3f(0.0); c[ii] = 1.0; o.ch = c;'} return o;
 }
 @fragment fn fs_caus(i: CO) -> @location(0) vec4f { let a = dpdx(i.old); let b = dpdy(i.old); let px = CTILE / ${QS.caus.toFixed(1)}; return vec4f(i.ch * min(abs(a.x * b.y - a.y * b.x) / (px * px), 14.0), 1.0); }
 @fragment fn fs_copy(i: FO) -> @location(0) vec4f { return textureSampleLevel(sA, sC, i.uv, 0.0); }
@@ -1826,13 +1845,23 @@ fn agx(c0: vec3f) -> vec3f {
   var x = clamp((log2(max(m * c0, vec3f(1e-10))) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0)); let x2 = x * x; let x4 = x2 * x2; x = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
   x = pow(max(x, vec3f(0.0)), vec3f(u.cvs.x)); x = mix(vec3f(dot(x, vec3f(0.2126, 0.7152, 0.0722))), x, u.cvs.y); return pow(max(mi * x, vec3f(0.0)), vec3f(2.2));
 }
+// 軽量経路の輪郭処理: 露出後の輝度で縁の向きを求めてならす(FXAA)。平坦部は同じサンプルで鮮鋭化
+fn fxT(uv: vec2f) -> vec3f { let c = textureSampleLevel(sA, sC, uv, 0.0).rgb; return c / (1.0 + max(c.r, max(c.g, c.b)) * u.misc.x); }
+fn fxI(c: vec3f) -> vec3f { return c / max(1.0 - max(c.r, max(c.g, c.b)) * u.misc.x, 0.004); }
+fn fxaa(uv: vec2f, e: vec2f) -> vec3f {
+  let W = vec3f(0.299, 0.587, 0.114) * u.misc.x; let m = fxT(uv); let a = fxT(uv + vec2f(-0.5, -0.5) * e); let b = fxT(uv + vec2f(0.5, -0.5) * e); let c = fxT(uv + vec2f(-0.5, 0.5) * e); let d = fxT(uv + vec2f(0.5, 0.5) * e);
+  let lm = dot(m, W); let la = sqrt(dot(a, W)); let lb = sqrt(dot(b, W)); let lc = sqrt(dot(c, W)); let ld = sqrt(dot(d, W)); let lo = min(sqrt(lm), min(min(la, lb), min(lc, ld))); let hi = max(sqrt(lm), max(max(la, lb), max(lc, ld)));
+  if (hi - lo < max(0.035, hi * 0.11)) { let s = fxI((a + b + c + d) * 0.25); let o = fxI(m); return clamp(o + (o - s) * 0.7, o * 0.75, o * 1.3 + 0.02); }
+  var r = vec2f((lc + ld) - (la + lb), (la + lc) - (lb + ld)); let k = 1.0 / (min(abs(r.x), abs(r.y)) + max((la + lb + lc + ld) * 0.03125, 0.0078)); r = clamp(r * k, vec2f(-6.0), vec2f(6.0)) * e;
+  let A = 0.5 * (fxT(uv - r * 0.1667) + fxT(uv + r * 0.1667)); let B = A * 0.5 + 0.25 * (fxT(uv - r * 0.5) + fxT(uv + r * 0.5)); let l = sqrt(dot(B, W)); return fxI(select(B, A, l < lo || l > hi));
+}
 @fragment fn fs_post(i: FO) -> @location(0) vec4f {
   var uv = i.uv; let e = u.res.zw; var c = vec3f(0.0); let cc = uv - 0.5; let wob = u.dof.w; if (wob > 0.0) { uv += vec2f(sin(uv.y * 23.0 + u.cam.w * 9.0), cos(uv.x * 19.0 + u.cam.w * 8.0)) * 0.006 * wob; }
-  let ca = cc * dot(cc, cc) * 0.0065; c = vec3f(textureSampleLevel(sA, sC, uv + ca, 0.0).r, textureSampleLevel(sA, sC, uv, 0.0).g, textureSampleLevel(sA, sC, uv - ca, 0.0).b);
+  ${LITE ? 'c = fxaa(uv, e);' : `let ca = cc * dot(cc, cc) * 0.0065; c = vec3f(textureSampleLevel(sA, sC, uv + ca, 0.0).r, textureSampleLevel(sA, sC, uv, 0.0).g, textureSampleLevel(sA, sC, uv - ca, 0.0).b);`}
   if (u.dof.y > 0.0) { // ボケ
     let z = linZ(vec2i(uv * u.res.xy)); let coc = min(abs(1.0 / u.dof.x - 1.0 / z) * u.dof.y, 1.0) * 0.017 * u.res.y; var s = c; var w = 1.0; let jt = ign(i.pos.xy) * 6.283;
-    for (var k = 0; k < 40; k++) { let r = sqrt((f32(k) + 0.5) / 40.0); let a = f32(k) * 2.39996 + jt * 0.15; let o = vec2f(cos(a), sin(a)) * r * 0.017 * u.res.y; let q = uv + o * e; let zq = linZ(vec2i(q * u.res.xy)); let cq = min(abs(1.0 / u.dof.x - 1.0 / zq) * u.dof.y, 1.0) * 0.017 * u.res.y; let cs = select(cq, min(cq, coc * 1.5), zq > z); let g = smoothstep(length(o) - 1.0, length(o) + 1.0, cs); s += min(textureSampleLevel(sA, sC, q, 0.0).rgb, vec3f(24.0)) * g; w += g; } c = s / w;
-  } else { let q = vec4f(e, -e.x, 0.0); let b = textureSampleLevel(sA, sC, uv + vec2f(e.x, 0.0), 0.0).rgb + textureSampleLevel(sA, sC, uv - vec2f(e.x, 0.0), 0.0).rgb + textureSampleLevel(sA, sC, uv + vec2f(0.0, e.y), 0.0).rgb + textureSampleLevel(sA, sC, uv - vec2f(0.0, e.y), 0.0).rgb; let hi = c * 1.35 + 0.02; c = clamp(c + (c - b * 0.25) * 0.38, c * 0.7, hi); }
+    for (var k = 0; k < ${QS.dof}; k++) { let r = sqrt((f32(k) + 0.5) / ${QS.dof}.0); let a = f32(k) * 2.39996 + jt * 0.15; let o = vec2f(cos(a), sin(a)) * r * 0.017 * u.res.y; let q = uv + o * e; let zq = linZ(vec2i(q * u.res.xy)); let cq = min(abs(1.0 / u.dof.x - 1.0 / zq) * u.dof.y, 1.0) * 0.017 * u.res.y; let cs = select(cq, min(cq, coc * 1.5), zq > z); let g = smoothstep(length(o) - 1.0, length(o) + 1.0, cs); s += min(textureSampleLevel(sA, sC, q, 0.0).rgb, vec3f(24.0)) * g; w += g; } c = s / w;
+  } ${LITE ? '' : `else { let q = vec4f(e, -e.x, 0.0); let b = textureSampleLevel(sA, sC, uv + vec2f(e.x, 0.0), 0.0).rgb + textureSampleLevel(sA, sC, uv - vec2f(e.x, 0.0), 0.0).rgb + textureSampleLevel(sA, sC, uv + vec2f(0.0, e.y), 0.0).rgb + textureSampleLevel(sA, sC, uv - vec2f(0.0, e.y), 0.0).rgb; let hi = c * 1.35 + 0.02; c = clamp(c + (c - b * 0.25) * 0.38, c * 0.7, hi); }`}
   c = mix(c, textureSampleLevel(sB, sC, uv, 0.0).rgb, u.misc.z); c *= u.misc.x; c *= 1.0 - dot(cc, cc) * 0.62; c = agx(c);
   c = pow(c, vec3f(1.0 / 2.2)); c += (ign(i.pos.xy + vec2f(17.0, 59.0)) - 0.5) * (1.0 / 255.0 + 0.010 * (1.0 - dot(c, vec3f(0.333)))); return vec4f(c, 1.0);
 }
@@ -1845,7 +1874,7 @@ function shader(name, code) {
   m.getCompilationInfo().then((i) => { for (const e of i.messages) if (e.type === 'error') { console.error(name, e.lineNum, e.linePos, e.message, '\n', code.split('\n')[e.lineNum - 1].slice(Math.max(0, e.linePos - 90), e.linePos + 90)); fail(`シェーダエラー(${name}): ${e.lineNum}: ${e.message}`); } });
   return m;
 }
-const HDR = 'rgba16float', DEPTH = 'depth32float', MS = QS.msaa;
+const HDR = 'rgba16float', DEPTH = 'depth32float', MS = MSAA;
 const mipN = (s) => Math.floor(Math.log2(s)) + 1;
 const sRep = device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: QS.aniso });
 const sClamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
@@ -1876,7 +1905,7 @@ const skyTex = device.createTexture({ size: [QS.sky, QS.sky / 2], mipLevelCount:
 }
 
 // ---- 波スペクトル(JONSWAP 風の方向スペクトルを 2 帯域に分割)
-const waveD = device.createTexture({ size: [FN, FN, 2], mipLevelCount: 9, format: HDR, usage: TU.STORAGE_BINDING | TU.TEXTURE_BINDING }), waveS = device.createTexture({ size: [FN, FN, 2], mipLevelCount: 9, format: HDR, usage: TU.STORAGE_BINDING | TU.TEXTURE_BINDING });
+const waveD = device.createTexture({ size: [FN, FN, 2], mipLevelCount: FL + 1, format: HDR, usage: TU.STORAGE_BINDING | TU.TEXTURE_BINDING }), waveS = device.createTexture({ size: [FN, FN, 2], mipLevelCount: FL + 1, format: HDR, usage: TU.STORAGE_BINDING | TU.TEXTURE_BINDING });
 const waveUB = [0, 1].map(() => device.createBuffer({ size: 16, usage: GU.UNIFORM | GU.COPY_DST })), WU = new Float32Array(4);
 let wavePass;
 {
@@ -1885,7 +1914,7 @@ let wavePass;
   for (let c = 0; c < 2; c++) {
     const dk = PI2 / WL[c], re = new Float32Array(FN * FN), im = new Float32Array(FN * FN); let v = 0;
     for (let j = 0; j < FN; j++) for (let i = 0; i < FN; i++) {
-      const kx = (i < 128 ? i : i - 256) * dk, kz = (j < 128 ? j : j - 256) * dk, k = Math.hypot(kx, kz); if (k < 1e-4 || i === 128 || j === 128) continue;
+      const kx = (i < FN / 2 ? i : i - FN) * dk, kz = (j < FN / 2 ? j : j - FN) * dk, k = Math.hypot(kx, kz); if (k < 1e-4 || i === FN / 2 || j === FN / 2) continue;
       const band = c ? sstep(KC * 0.7, KC * 1.3, k) : 1 - sstep(KC * 0.7, KC * 1.3, k); if (band <= 0) continue;
       const cd = (kx * wx + kz * wz) / k, dir = 0.22 + (cd > 0 ? 1 : 0.25) * cd * cd, P = Math.exp(-1.25 / Math.pow(k / 1.05, 2)) / Math.pow(k, c ? 3.75 : 4) * dir * Math.exp(-Math.pow(k / 95, 2)) * band;
       const [a, b] = g(), s = Math.sqrt(P) * dk, o = j * FN + i; re[o] = a * s; im[o] = b * s; v += k * k * 2 * (re[o] * re[o] + im[o] * im[o]);
@@ -1899,10 +1928,10 @@ let wavePass;
   const p = (e, l) => device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: l }), compute: { module: mod, entryPoint: e } }), pS = p('cs_spec', [l0]), pF = p('cs_fft', [l0]), pO = p('cs_out', [l0]), pM = p('cs_mip', [l00, l1]);
   const hb = gbuf(H0, GU.STORAGE), sb = [0, 1].map(() => device.createBuffer({ size: FN * FN * 2 * 16, usage: GU.STORAGE })), lv = (t, m) => t.createView({ dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1 });
   const bg = waveUB.map((b) => device.createBindGroup({ layout: l0, entries: [b, hb, ...sb].map((buffer, binding) => ({ binding, resource: { buffer } })).concat([{ binding: 4, resource: lv(waveD, 0) }, { binding: 5, resource: lv(waveS, 0) }]) }));
-  const b0 = device.createBindGroup({ layout: l00, entries: [] }), mb = []; for (let m = 1; m < 9; m++) for (const t of [waveD, waveS]) mb.push([FN >> m, device.createBindGroup({ layout: l1, entries: [{ binding: 0, resource: lv(t, m - 1) }, { binding: 1, resource: lv(t, m) }] })]);
+  const b0 = device.createBindGroup({ layout: l00, entries: [] }), mb = []; for (let m = 1; m <= FL; m++) for (const t of [waveD, waveS]) mb.push([FN >> m, device.createBindGroup({ layout: l1, entries: [{ binding: 0, resource: lv(t, m - 1) }, { binding: 1, resource: lv(t, m) }] })]);
   wavePass = (enc) => {
     WU[0] = G.time + 40; WU[2] = WL[0]; WU[3] = WL[1]; WU[1] = 0; device.queue.writeBuffer(waveUB[0], 0, WU); WU[1] = 1; device.queue.writeBuffer(waveUB[1], 0, WU);
-    const c = enc.beginComputePass(); c.setBindGroup(0, bg[0]); c.setPipeline(pS); c.dispatchWorkgroups(32, 32, 2); c.setPipeline(pF); c.dispatchWorkgroups(FN, 2); c.setBindGroup(0, bg[1]); c.dispatchWorkgroups(FN, 2); c.setPipeline(pO); c.dispatchWorkgroups(32, 32, 2);
+    const c = enc.beginComputePass(); c.setBindGroup(0, bg[0]); c.setPipeline(pS); c.dispatchWorkgroups(FN / 8, FN / 8, 2); c.setPipeline(pF); c.dispatchWorkgroups(FN, 2); c.setBindGroup(0, bg[1]); c.dispatchWorkgroups(FN, 2); c.setPipeline(pO); c.dispatchWorkgroups(FN / 8, FN / 8, 2);
     c.setPipeline(pM); c.setBindGroup(0, b0); for (const [s, b] of mb) { c.setBindGroup(1, b); c.dispatchWorkgroups(Math.ceil(s / 8), Math.ceil(s / 8), 2); } c.end();
   };
 }
@@ -1918,7 +1947,7 @@ const bgl0 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 
 const T2A = { viewDimension: '2d-array' };
 const bgl1 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: VF, sampler: {} }, { binding: 1, visibility: VF, sampler: {} }, { binding: 2, visibility: FS, sampler: { type: 'comparison' } }, { binding: 3, visibility: VF, texture: T2A }, { binding: 4, visibility: VF, texture: T2A }, { binding: 5, visibility: VF, texture: T2A }, { binding: 6, visibility: VF, texture: T2A }, { binding: 7, visibility: VF, texture: {} }, { binding: 8, visibility: VF, texture: {} }, { binding: 9, visibility: FS, texture: { sampleType: 'depth', viewDimension: '2d-array' } }] });
 const bgl2 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: FS, texture: {} }, { binding: 1, visibility: FS, texture: { sampleType: 'unfilterable-float' } }, { binding: 2, visibility: FS, texture: {} }, { binding: 3, visibility: FS, texture: {} }] });
-const bgl3 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: FS, texture: { sampleType: 'depth', multisampled: true } }] });
+const bgl3 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: FS, texture: { sampleType: 'depth', multisampled: MS > 1 } }] });
 const bg0 = device.createBindGroup({ layout: bgl0, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: { buffer: pvBuf, size: 80 } }, { binding: 2, resource: { buffer: instBuf } }, { binding: 3, resource: { buffer: visBuf } }] });
 const dummy = device.createTexture({ size: [1, 1], format: HDR, usage: TU.TEXTURE_BINDING }).createView(), dummyD = device.createTexture({ size: [1, 1, 3], format: DEPTH, usage: TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT }).createView({ dimension: '2d-array' });
 const env = (caus, sh) => device.createBindGroup({ layout: bgl1, entries: [sRep, sClamp, sCmp, matA.createView(), matN.createView(), waveD.createView(), waveS.createView(), caus, skyTex.createView(), sh].map((resource, binding) => ({ binding, resource })) });
@@ -1934,21 +1963,28 @@ const BL_PRE = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, 
 const BL_ALPHA = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } };
 const BL_ADD = { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } };
 const BL_MUL = { color: { srcFactor: 'zero', dstFactor: 'src' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } };
-const dOp = { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' }, dTr = { format: DEPTH, depthWriteEnabled: false, depthCompare: 'greater' }, dNo = { format: DEPTH, depthWriteEnabled: false, depthCompare: 'always' };
+const dOp = { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' }, dTr = { format: DEPTH, depthWriteEnabled: false, depthCompare: 'greater' }, dBg = { format: DEPTH, depthWriteEnabled: false, depthCompare: 'greater-equal' }, dNo = { format: DEPTH, depthWriteEnabled: false, depthCompare: 'always' };
 // パイプラインは並列に非同期コンパイル
 const JOBS = [], PIPE = {};
 function pipe(name, vs, fs, o) {
   JOBS.push(device.createRenderPipelineAsync({ label: name, layout: o.layout || layO, vertex: { module: mod, entryPoint: vs, buffers: o.buffers || [] }, fragment: fs ? { module: mod, entryPoint: fs, targets: [{ format: o.format || HDR, blend: o.blend }] } : undefined,
-    primitive: { topology: o.topo || 'triangle-list', cullMode: 'none' }, depthStencil: o.ds, multisample: o.ms ? { count: MS, alphaToCoverageEnabled: !!o.a2c } : undefined }).then((p) => { PIPE[name] = p; }, (e) => { console.error(name, e.message); fail('パイプライン作成に失敗しました: ' + name); }));
+    primitive: { topology: o.topo || 'triangle-list', cullMode: 'none' }, depthStencil: o.ds, multisample: o.ms && MS > 1 ? { count: MS, alphaToCoverageEnabled: !!o.a2c } : undefined }).then((p) => { PIPE[name] = p; }, (e) => { console.error(name, e.message); fail('パイプライン作成に失敗しました: ' + name); }));
 }
 pipe('shadow', 'vs_shadow', null, { layout: layS, buffers: VBL, ds: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 1.8 } });
-pipe('bg', 'vs_full', 'fs_bg', { ds: dNo, ms: 1 }); pipe('obj', 'vs_obj', 'fs_obj', { ds: dOp, ms: 1, buffers: VBL }); pipe('leaf', 'vs_obj', 'fs_leaf', { ds: dOp, ms: 1, a2c: 1, buffers: VBL }); pipe('jelly', 'vs_obj', 'fs_jelly', { ds: dTr, ms: 1, buffers: VBL, blend: BL_PRE });
+pipe('bg', 'vs_full', 'fs_bg', { ds: dBg, ms: 1 }); pipe('obj', 'vs_obj', 'fs_obj', { ds: dOp, ms: 1, buffers: VBL }); pipe('leaf', 'vs_obj', 'fs_leaf', { ds: dOp, ms: 1, a2c: 1, buffers: VBL }); pipe('jelly', 'vs_obj', 'fs_jelly', { ds: dTr, ms: 1, buffers: VBL, blend: BL_PRE });
 pipe('surf', 'vs_surf', 'fs_surf', { layout: layP, ds: dOp, ms: 1 }); pipe('line', 'vs_line', 'fs_line', { ds: dTr, ms: 1, blend: BL_ALPHA, topo: 'triangle-strip' }); pipe('part', 'vs_part', 'fs_part', { ds: dTr, ms: 1, blend: BL_PRE, buffers: PBL });
+if (MS === 1) pipe('comp', 'vs_full', 'fs_comp', { layout: layP, ds: dNo, ms: 1 });
 pipe('aoApply', 'vs_full', 'fs_aoApply', { layout: layP, ds: dNo, ms: 1, blend: BL_MUL }); pipe('volApply', 'vs_full', 'fs_volApply', { layout: layP, ds: dNo, ms: 1, blend: BL_ADD });
 pipe('linz', 'vs_full', 'fs_linz', { layout: layZ, format: 'r32float' }); pipe('ao', 'vs_full', 'fs_ao', { layout: layP, format: 'r8unorm' }); pipe('aoBlur', 'vs_full', 'fs_blur', { layout: layP, format: 'r8unorm' });
 pipe('vol', 'vs_full', 'fs_vol', { layout: layP }); pipe('blur', 'vs_full', 'fs_blur', { layout: layP }); pipe('bdown', 'vs_full', 'fs_bdown', { layout: layP }); pipe('bup', 'vs_full', 'fs_bup', { layout: layP, blend: BL_ADD });
 pipe('caus', 'vs_caus', 'fs_caus', { blend: BL_ADD }); pipe('copy', 'vs_full', 'fs_copy', { layout: layP }); pipe('post', 'vs_full', 'fs_post', { layout: layP, format: FMT });
-await Promise.all(JOBS);
+// 待つ間に画面の更新間隔を測る(省電力の 30Hz や 120Hz 端末でも正しい目標にするため)
+const HZ = [144, 120, 90, 60, 30].map((h) => 1000 / h), snapHz = (p) => HZ.reduce((a, b) => (Math.abs(Math.log(b / p)) < Math.abs(Math.log(a / p)) ? b : a));
+let tick = 1000 / 60;
+{
+  let on = true, t0 = 0; const d = [], f = (t) => { if (t0) d.push(t - t0); t0 = t; if (on) requestAnimationFrame(f); }; requestAnimationFrame(f);
+  await Promise.all(JOBS); on = false; if (d.length > 11) { d.sort((a, b) => a - b); tick = snapHz(d[Math.floor(d.length * 0.3)]); }
+}
 
 const partBuf = gbuf(new Float32Array(PART), GU.VERTEX);
 const MV = (t, m) => t.createView({ baseMipLevel: m, mipLevelCount: 1 });
@@ -1957,8 +1993,8 @@ for (let m = 1; m < causTex.mipLevelCount; m++) causMip.push([{ colorAttachments
 const shPass = [0, 1, 2].map((i) => ({ colorAttachments: [], depthStencilAttachment: { view: shTex.createView({ dimension: '2d', baseArrayLayer: i, arrayLayerCount: 1 }), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 } }));
 
 // ---- 画面サイズ依存のターゲット
-let W = 0, Hh = 0, RW = 0, RH = 0, dynScale = 1, RT = null, capTex, capBuf, capBPR = 0, capView, capReq = null;
-const RS = +(Q.get('scale') || 0), BLOOM = 6;
+let W = 0, Hh = 0, RW = 0, RH = 0, dynScale = 1, div = 1, RT = null, capTex, capBuf, capBPR = 0, capView, capReq = null;
+const RS = +(Q.get('scale') || 0), BLOOM = QS.bloom;
 const postPass = { colorAttachments: [{ view: null, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] };
 function resize() {
   const dpr = RS || Math.min(window.devicePixelRatio || 1, QS.dpr);
@@ -1967,12 +2003,13 @@ function resize() {
   W = w; Hh = h; RW = rw; RH = rh; if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   if (RT) for (const t of RT.tex) t.destroy();
   const tex = [], mk = (s, format, usage, sampleCount = 1, mips = 1) => { const t = device.createTexture({ size: s, format, sampleCount, mipLevelCount: mips, usage: usage | TU.RENDER_ATTACHMENT }); tex.push(t); return t; }, B = TU.TEXTURE_BINDING, full = [rw, rh], half = [Math.max(1, rw >> 1), Math.max(1, rh >> 1)];
-  const msC = mk(full, HDR, 0, MS), msD = mk(full, DEPTH, B, MS), opq = mk(full, HDR, B).createView(), fin = mk(full, HDR, B).createView(), lz = mk(full, 'r32float', B).createView(), a0 = mk(half, 'r8unorm', B).createView(), a1 = mk(half, 'r8unorm', B).createView(), v0 = mk(half, HDR, B).createView(), v1 = mk(half, HDR, B).createView();
+  const vsz = [Math.max(1, Math.round(rw / QS.volDiv)), Math.max(1, Math.round(rh / QS.volDiv))];
+  const msC = MS > 1 ? mk(full, HDR, 0, MS) : null, msD = mk(full, DEPTH, B, MS), opq = mk(full, HDR, B).createView(), fin = mk(full, HDR, B).createView(), lz = mk(full, 'r32float', B).createView(), a0 = mk(half, 'r8unorm', B).createView(), a1 = mk(half, 'r8unorm', B).createView(), v0 = mk(vsz, HDR, B).createView(), v1 = mk(vsz, HDR, B).createView();
   const blT = mk(half, HDR, B, 1, Math.min(BLOOM, mipN(Math.min(...half)))), nb = blT.mipLevelCount, bl = []; for (let i = 0; i < nb; i++) bl.push(MV(blT, i));
-  const cv = msC.createView(), dv = msD.createView();
+  const cv = msC && msC.createView(), dv = msD.createView();
   RT = { tex, nb,
-    opaque: { colorAttachments: [{ view: cv, resolveTarget: opq, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }], depthStencilAttachment: { view: dv, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0 } },
-    trans: { colorAttachments: [{ view: cv, resolveTarget: fin, loadOp: 'load', storeOp: 'discard' }], depthStencilAttachment: { view: dv, depthLoadOp: 'load', depthStoreOp: 'discard' } },
+    opaque: { colorAttachments: [{ view: cv || opq, resolveTarget: cv ? opq : undefined, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }], depthStencilAttachment: { view: dv, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0 } },
+    trans: { colorAttachments: [cv ? { view: cv, resolveTarget: fin, loadOp: 'load', storeOp: 'discard' } : LOADED(fin)], depthStencilAttachment: { view: dv, depthLoadOp: 'load', depthStoreOp: 'discard' } },
     linz: { colorAttachments: [LOADED(lz)] }, ao: [{ colorAttachments: [LOADED(a0)] }, { colorAttachments: [LOADED(a1)] }], vol: [{ colorAttachments: [LOADED(v0)] }, { colorAttachments: [LOADED(v1)] }],
     gZ: device.createBindGroup({ layout: bgl3, entries: [{ binding: 0, resource: dv }] }), gN: scr(), gLz: scr(null, lz), gA0: scr(a0, lz), gA1: scr(a1, lz), gV0: scr(v0, lz), gV1: scr(v1, lz), gT: scr(opq, lz, v0, a0), gP: scr(fin, lz, bl[0]),
     bd: bl.map((v, i) => [{ colorAttachments: [LOADED(v)] }, scr(i ? bl[i - 1] : fin)]), bu: bl.slice(0, -1).map((v, i) => [{ colorAttachments: [LOADED(v, 'load')] }, scr(bl[i + 1])]).reverse() };
@@ -2003,26 +2040,32 @@ function camMatrix(asp) {
 }
 // シャドウカスケード: 視点前方の球をテクセル単位にスナップした正射影
 const SV = [0, 1, 2].map(() => new Float32Array(16)), CSM = new Float32Array(3);
+let shMask = 7, shSeq = 0; const SHL = [0, 0, 0], SHO = [1, 2, 1, 4]; // 今フレームに描くカスケード(ビット)
 function cascades() {
+  // 軽量経路は 1 フレームに 1 枚ずつ。カメラが飛んだときだけ全部描き直す。行列は描いた時点のまま保つ
+  const jump = frameN < 4 || (SHL[1] < 0) !== (cam.y < 0) || Math.hypot(cam.x - SHL[0], cam.y - SHL[1], cam.z - SHL[2]) > 1.2; SHL[0] = cam.x; SHL[1] = cam.y; SHL[2] = cam.z;
+  shMask = !LITE || jump || (CAP && !Q.has('stag')) ? 7 : SHO[shSeq++ & 3];
   const L = cam.y < 0 ? SUNW : SUN, R0 = cam.y < 0 ? [7, 21, 66] : [6, 26, 105]; let sx = L[2], sz = -L[0], l = Math.hypot(sx, sz); sx /= l; sz /= l; const ux = L[1] * sz, uy = L[2] * sx - L[0] * sz, uz = -L[1] * sx;
   for (let i = 0; i < 3; i++) {
+    if (!(shMask >> i & 1)) continue;
     const r = R0[i], k = r * 0.82, cx = cam.x + CB[6] * k, cy = Math.min(cam.y + CB[7] * k, 14), cz = cam.z + CB[8] * k, tx = 2 * r / QS.shadow, D = r + 70, m = SV[i]; CSM[i] = r;
     const a = Math.round((sx * cx + sz * cz) / tx) * tx, b = Math.round((ux * cx + uy * cy + uz * cz) / tx) * tx, c = L[0] * cx + L[1] * cy + L[2] * cz;
     m[0] = sx / r; m[4] = 0; m[8] = sz / r; m[12] = -a / r; m[1] = ux / r; m[5] = uy / r; m[9] = uz / r; m[13] = -b / r; m[2] = -L[0] / (2 * D); m[6] = -L[1] / (2 * D); m[10] = -L[2] / (2 * D); m[14] = 0.5 + c / (2 * D); m[3] = 0; m[7] = 0; m[11] = 0; m[15] = 1;
   }
 }
 // ---- カリング: 視錐台 / カスケードごとに可視インスタンスを LOD 別に並べる
-const PL = new Float64Array(16), TL = [0, 1, 2].map(() => new Uint32Array(IN)), TC = [0, 0, 0], DRAWS = [0, 1, 2, 3].map(() => ({ n: 0, m: [], f: [], c: [], p: [] })); let visN = 0;
+const PL = new Float64Array(16), TL = [0, 1, 2, 3].map(() => new Uint32Array(IN)), TC = [0, 0, 0, 0], DRAWS = [0, 1, 2, 3].map(() => ({ n: 0, m: [], f: [], c: [], p: [] })); let visN = 0;
 function cull(di, m, bit) {
   for (let i = 0; i < 4; i++) { const r = i >> 1, s = i & 1 ? -1 : 1; let a = m[3] + s * m[r], b = m[7] + s * m[4 + r], c = m[11] + s * m[8 + r], d = m[15] + s * m[12 + r]; const l = Math.hypot(a, b, c); PL[i * 4] = a / l; PL[i * 4 + 1] = b / l; PL[i * 4 + 2] = c / l; PL[i * 4 + 3] = d / l; }
-  const D = DRAWS[di]; D.n = 0; const cx = cam.x, cy = cam.y, cz = cam.z, wet = cy >= 0;
+  const D = DRAWS[di], minR = LITE ? (bit === 4 ? 1.1 : bit === 2 ? 0.4 : 0) : 0; D.n = 0; const cx = cam.x, cy = cam.y, cz = cam.z, wet = cy >= 0;
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi]; if (bit && !(g.sh & bit)) continue;
-    const nl = g.lods.length, n = g.ids.length, mx = g.max; TC[0] = TC[1] = TC[2] = 0;
+    const nl = g.lods.length, n = g.ids.length, small = g.max < 1e8, mx = small ? g.max * QS.far : g.max, lk = g.pipe === 1 ? 1 : QS.lod, d0 = g.dist[0] * lk, d1 = g.dist[1] * lk, d2 = g.dist[2] * lk; TC[0] = TC[1] = TC[2] = TC[3] = 0;
+    if (LITE && bit === 2 && (g === g_sch || g === g_reef)) continue;
     for (let i = 0; i < n; i++) {
-      const x = g.bx[i], y = g.by[i], z = g.bz[i], r = g.br[i], d = Math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz)) - r; if (d > mx) continue;
+      const x = g.bx[i], y = g.by[i], z = g.bz[i], r = g.br[i], d = Math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz)) - r; if (d > mx || r < minR || (LITE && wet && small && y < -2 && d > 20)) continue;
       if (PL[0] * x + PL[1] * y + PL[2] * z + PL[3] < -r || PL[4] * x + PL[5] * y + PL[6] * z + PL[7] < -r || PL[8] * x + PL[9] * y + PL[10] * z + PL[11] < -r || PL[12] * x + PL[13] * y + PL[14] * z + PL[15] < -r) continue;
-      let L = 0; if (nl > 1 && d > g.dist[0]) L = 1; if (nl > 2 && d > g.dist[1]) L = 2; if (bit === 4 || (wet && y < -2)) L = Math.min(L + 1, nl - 1); TL[L][TC[L]++] = g.ids[i];
+      let L = 0; if (nl > 1 && d > d0) L = 1; if (nl > 2 && d > d1) L = 2; if (nl > 3 && d > d2) L = 3; if (bit === 4 || (LITE && bit) || (wet && y < -2)) L = Math.min(L + (LITE && bit === 4 ? 2 : 1), nl - 1); TL[L][TC[L]++] = g.ids[i];
     }
     for (let L = 0; L < nl; L++) { const c = TC[L]; if (!c) continue; if (visN + c > VIS.length) return; VIS.set(TL[L].subarray(0, c), visN); const k = D.n++; D.m[k] = g.lods[L]; D.f[k] = visN; D.c[k] = c; D.p[k] = g.pipe; visN += c; }
   }
@@ -2626,7 +2669,7 @@ function showCatch(cm, kg) {
 drawRecord(); setGauge(0); UI.setTitle(UI.title);
 
 // ================================================================ メインループ
-let last = performance.now(), frameN = 0, slowT = 0, slowN = 0;
+let last = performance.now(), frameN = 0;
 const SUBMIT = [null];
 const DEC = [0, 0];
 const ROD = { bx: 0, by: 0, bz: 0 };
@@ -2674,21 +2717,21 @@ function writeUniforms(dt) {
 function screenPass(enc, desc, name, g2, sl = 7) { const p = enc.beginRenderPass(desc); p.setPipeline(PIPE[name]); p.setBindGroup(0, bg0, SLOT[sl]); p.setBindGroup(1, bg1); p.setBindGroup(2, g2); p.draw(3); p.end(); }
 function render(enc) {
   const under = cam.y < 0;
-  visN = 0; cull(0, VP, 0); for (let i = 0; i < 3; i++) cull(i + 1, SV[i], 1 << i);
+  visN = 0; cull(0, VP, 0); for (let i = 0; i < 3; i++) if (shMask >> i & 1) cull(i + 1, SV[i], 1 << i);
   device.queue.writeBuffer(ubuf, 0, UF); device.queue.writeBuffer(pvBuf, 0, PVF); device.queue.writeBuffer(instBuf, 0, DYN); device.queue.writeBuffer(visBuf, 0, VIS, 0, visN);
   wavePass(enc);
-  let p = enc.beginRenderPass(causPass); p.setPipeline(PIPE.caus); p.setBindGroup(0, bg0, SLOT[7]); p.setBindGroup(1, bg1c); p.draw(QS.causGrid * QS.causGrid * 6, 3); p.end();
+  let p = enc.beginRenderPass(causPass); p.setPipeline(PIPE.caus); p.setBindGroup(0, bg0, SLOT[7]); p.setBindGroup(1, bg1c); p.draw(QS.causGrid * QS.causGrid * 6, LITE ? 1 : 3); p.end();
   for (const [d, b] of causMip) { p = enc.beginRenderPass(d); p.setPipeline(PIPE.copy); p.setBindGroup(0, bg0, SLOT[7]); p.setBindGroup(1, bg1c); p.setBindGroup(2, b); p.draw(3); p.end(); }
-  for (let i = 0; i < 3; i++) { p = enc.beginRenderPass(shPass[i]); p.setPipeline(PIPE.shadow); p.setBindGroup(0, bg0, SLOT[i + 1]); drawList(p, i + 1, 0); drawList(p, i + 1, 1); p.end(); }
+  for (let i = 0; i < 3; i++) { if (!(shMask >> i & 1)) continue; p = enc.beginRenderPass(shPass[i]); p.setPipeline(PIPE.shadow); p.setBindGroup(0, bg0, SLOT[i + 1]); drawList(p, i + 1, 0); drawList(p, i + 1, 1); p.end(); }
   // 不透明
-  p = enc.beginRenderPass(RT.opaque); p.setBindGroup(0, bg0, SLOT[0]); p.setBindGroup(1, bg1); p.setPipeline(PIPE.bg); p.draw(3); p.setPipeline(PIPE.obj); drawList(p, 0, 0); p.setPipeline(PIPE.leaf); drawList(p, 0, 1); p.end();
+  p = enc.beginRenderPass(RT.opaque); p.setBindGroup(0, bg0, SLOT[0]); p.setBindGroup(1, bg1); p.setPipeline(PIPE.obj); drawList(p, 0, 0); p.setPipeline(PIPE.leaf); drawList(p, 0, 1); p.setPipeline(PIPE.bg); p.draw(3); p.end();
   p = enc.beginRenderPass(RT.linz); p.setPipeline(PIPE.linz); p.setBindGroup(0, bg0, SLOT[7]); p.setBindGroup(1, bg1); p.setBindGroup(2, RT.gN); p.setBindGroup(3, RT.gZ); p.draw(3); p.end();
   if (QS.ao) { screenPass(enc, RT.ao[0], 'ao', RT.gLz); screenPass(enc, RT.ao[1], 'aoBlur', RT.gA0, 4); screenPass(enc, RT.ao[0], 'aoBlur', RT.gA1, 5); }
   screenPass(enc, RT.vol[0], 'vol', RT.gLz); screenPass(enc, RT.vol[1], 'blur', RT.gV0, 4); screenPass(enc, RT.vol[0], 'blur', RT.gV1, 5);
   // 水面・半透明
   p = enc.beginRenderPass(RT.trans); p.setBindGroup(0, bg0, SLOT[0]); p.setBindGroup(1, bg1); p.setBindGroup(2, RT.gT);
-  if (QS.ao) { p.setPipeline(PIPE.aoApply); p.draw(3); }
-  p.setPipeline(PIPE.surf); p.draw(pick(160, 224, 320, 400) * pick(110, 150, 210, 260) * 6);
+  if (MS === 1) { p.setPipeline(PIPE.comp); p.draw(3); } else if (QS.ao) { p.setPipeline(PIPE.aoApply); p.draw(3); }
+  p.setPipeline(PIPE.surf); p.draw(QS.surfA * QS.surfR * 6);
   p.setPipeline(PIPE.volApply); p.draw(3);
   if (under) { p.setPipeline(PIPE.jelly); drawList(p, 0, 2); }
   p.setPipeline(PIPE.line); p.draw(192);
@@ -2734,15 +2777,32 @@ function step(dt) {
     const bed = clamp(Math.round(100 + H(G.px, G.pz) * 20), 0, 100); if (bed !== lastUI.bed) { lastUI.bed = bed; ui.dBed.style.height = PCT[bed]; }
   }
 }
+// 動的解像度とフレーム間隔: 間に合わないときは、超過した分から必要な解像度を見積もって一度で下げる。
+// タッチ端末で下限まで下げても足りなければ更新間隔を 1 段ずつ広げて揃える(60 → 30、120Hz なら 60 → 40 → 30。ばらつくより滑らかに見える)
+const SMIN = coarse ? 0.62 : 0.55, PW = new Float32Array(24), base = () => (coarse ? Math.max(1, Math.ceil(10.5 / tick)) : 1); let pn = -16;
+div = base();
+try { const s = JSON.parse(localStorage.getItem('fishing.pace')); if (coarse && !RS && s && s.q === QL && Date.now() - s.t < 864e5) { dynScale = clamp(s.s * 1.08, SMIN, 1); div = clamp(s.div | 0, div, Math.max(div, Math.round(1000 / 30 / tick))); resize(); } } catch (e) { /* 記録なし */ }
+function pace(ms) {
+  if (ms > 700) { pn = -8; return; } // タブ切り替えなど
+  if (pn < 0) { pn++; return; }
+  PW[pn++] = ms; if (pn < PW.length) return;
+  pn = 0; PW.sort(); let a = 0; const n = PW.length - 2; for (let i = 0; i < n; i++) a += PW[i]; a /= n; // 単発の引っ掛かりは除く
+  if (coarse && div === 1 && PW[2] < tick * 0.7) { tick = snapHz(PW[2]); div = base(); return; } // 起動時の測定が遅すぎた場合の補正
+  const goal = coarse ? div * tick : Math.max(tick, 1000 / 60); if (a < goal * (coarse ? 1.1 : 1.35)) return;
+  if (dynScale > SMIN) dynScale = Math.max(SMIN, dynScale * clamp(Math.sqrt(goal / a) * 0.97, 0.72, 0.93));
+  else if (coarse && goal < 25) { div++; dynScale = Math.min(1, dynScale * Math.sqrt(div / (div - 1)) * 0.92); } else return;
+  resize(); pn = -8;
+  if (coarse) try { localStorage.setItem('fishing.pace', JSON.stringify({ q: QL, s: dynScale, div, t: Date.now() })); } catch (e) { /* 保存できない環境 */ }
+}
 function frame(now) {
   requestAnimationFrame(frame);
   if (CAP && !capReq) return;
+  if (coarse && !CAP && !bench.on && div > 1 && now - last < (div - 0.5) * tick) return; // 120Hz 端末は 60、重い端末は 30 に揃えて間隔を一定にする
   const rawDt = (now - last) / 1000; last = now;
   const dt = CAP ? CAP_DT : clamp(rawDt, 0, 0.05);
   if (bench.on && !bench.done && frameN > 30) { if (bench.n < FT_LOG.length) FT_LOG[bench.n++] = rawDt * 1000; }
   frameN++;
-  // 動的解像度: 重いときだけ内部解像度を段階的に下げる
-  if (!CAP && !bench.on && !RS && frameN > 40 && rawDt < 0.25) { slowT += rawDt; if (++slowN >= 40) { if (slowT / slowN > 0.0225 && dynScale > 0.55) { dynScale = Math.max(0.55, dynScale * 0.87); resize(); } slowT = slowN = 0; } }
+  if (!CAP && !bench.on && !RS) pace(rawDt * 1000);
   step(dt);
   writeUniforms(dt);
   const enc = device.createCommandEncoder();
@@ -2773,7 +2833,7 @@ function frame(now) {
   if (PERF && !bench.done) {
     perfAcc += rawDt * 1000; perfN++; perfT += rawDt;
     if (perfT > 0.5) {
-      ui.perf.textContent = `${RW}x${RH}  frame ${(perfAcc / perfN).toFixed(2)} ms` + (HAS_TS ? `  GPU ${gpuMs.toFixed(2)} ms` : '') + (bench.on ? `\nbench ${bench.t.toFixed(1)} / ${BENCH_T} s` : '');
+      ui.perf.textContent = `${QNAME[QL]} ${RW}x${RH}  ${Math.round(1000 / (tick * div))}/${Math.round(1000 / tick)}Hz  frame ${(perfAcc / perfN).toFixed(2)} ms` + (HAS_TS ? `  GPU ${gpuMs.toFixed(2)} ms` : '') + (bench.on ? `\nbench ${bench.t.toFixed(1)} / ${BENCH_T} s` : '');
       perfAcc = 0; perfN = 0; perfT = 0;
     }
   }
@@ -2781,7 +2841,7 @@ function frame(now) {
 toReady();
 if (BENCH || POSE >= 0) document.body.classList.add('free');
 window.__ready = true;
-if (CAP) { window.__game = G; window.__FT = FT; window.__fishes = fishes; window.__cam = cam; window.__orbit = orbit; window.__fn = { splash, toRetrieve, enterFight, endFightLanded, releaseCast, startCharge, enterBite }; window.__inst = IN; window.__look = LOOK; window.__sim = step; window.__ui = UI; window.__view = (...v) => { POSES.push(v.slice(0, 6)); cam.fov = v[6] * Math.PI / 180; POSE = POSES.length - 1; POSES[POSE].push(20); document.body.classList.add('free'); }; window.__pose = (n) => { POSE = n; document.body.classList.toggle('free', n >= 0); }; $('load').style.display = 'none'; }
+if (CAP) { window.__game = G; window.__FT = FT; window.__fishes = fishes; window.__cam = cam; window.__orbit = orbit; window.__fn = { splash, toRetrieve, enterFight, endFightLanded, releaseCast, startCharge, enterBite }; window.__inst = IN; window.__look = LOOK; window.__sim = step; window.__ui = UI; window.__tri = () => { const nm = new Map(); for (const g of groups) g.lods.forEach((m, i) => nm.set(m, g.name + i)); return DRAWS.map((D) => { const r = []; let t = 0; for (let k = 0; k < D.n; k++) { const v = D.m[k].n * D.c[k] / 3000; t += v; r.push([nm.get(D.m[k]), Math.round(v), D.c[k]]); } r.sort((a, b) => b[1] - a[1]); return Math.round(t) + 'k: ' + r.slice(0, 12).map((x) => x[0] + ' ' + x[1] + 'k(' + x[2] + ')').join(', '); }); }; window.__view = (...v) => { POSES.push(v.slice(0, 6)); cam.fov = v[6] * Math.PI / 180; POSE = POSES.length - 1; POSES[POSE].push(20); document.body.classList.add('free'); }; window.__pose = (n) => { POSE = n; document.body.classList.toggle('free', n >= 0); }; $('load').style.display = 'none'; }
 window.__grab = () => new Promise((r) => { capReq = r; });
 requestAnimationFrame(frame);
 </script>
